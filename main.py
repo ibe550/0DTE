@@ -599,6 +599,82 @@ def send_telegram_early_alert(sig, spx_price):
     return {"status": "sent", "results": results}
 
 
+_LAST_50_TG = {}  # {direction: ts} — 인스턴스 내 중복 발송 방지 (30분 쿨다운)
+
+
+def send_telegram_50_alert(sig, spx_price):
+    """RSI 50선 돌파/이탈 텔레그램 — 모멘텀 전환 확인. 조기 경보보다 늦지만
+    더 확실하다 (James 관찰, 2026-11-28). 같은 방향은 30분에 1회만
+    (KV + 메모리 이중 가드). 대시보드에서 발송."""
+    if _is_market_holiday():
+        return {"status": "skipped", "reason": "휴장일"}
+    if not sig or not sig.get("dir"):
+        return {"status": "skipped", "reason": "50선 신호 없음"}
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_ids_raw = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_ids_raw:
+        return {"status": "error", "reason": "환경변수 누락"}
+
+    direction = sig["dir"]
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    now_ts = time.time()
+    kv_key = f"fifty-tg:{today}:{direction}"
+    # 30분 쿨다운 (같은 방향 오보 연발 방지).
+    if _LAST_50_TG.get(direction) and now_ts - _LAST_50_TG[direction] < 1800:
+        return {"status": "skipped", "reason": "쿨다운 중 (메모리)"}
+    if KV_AVAILABLE:
+        try:
+            last = kv_get(kv_key)
+            if last and now_ts - float(last) < 1800:
+                _LAST_50_TG[direction] = now_ts
+                return {"status": "skipped", "reason": "쿨다운 중 (KV)"}
+        except Exception:
+            pass
+    _LAST_50_TG[direction] = now_ts
+    if KV_AVAILABLE:
+        try:
+            kv_set(kv_key, str(now_ts), ex_seconds=36 * 3600)
+        except Exception:
+            pass
+
+    dir_txt = "상승" if direction == "up" else "하락"
+    arrow = "📈" if direction == "up" else "📉"
+    price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
+    now_str = datetime.now(ET).strftime("%H:%M")
+    msg = (
+        f"🎯 [모멘텀 전환 — {dir_txt}]\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"{arrow} {sig.get('note')}\n"
+        f"📍 SPX 현재가: {price_str}\n"
+        f"⏱ 신호 시각: {now_str} ET\n"
+        f"📊 RSI {sig['rsi']:.1f} · 이동평균 {sig['ma']:.1f}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"RSI 50선 돌파/이탈 — 모멘텀 전환 확인\n"
+        f"SPX 0DTE DEFENDER Realtime Alert"
+    )
+
+    chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
+    results = []
+    for cid in chat_ids:
+        ok, err = False, None
+        for _ in range(2):
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": cid, "text": msg},
+                    timeout=4,
+                )
+                if r.status_code == 200:
+                    ok = True
+                    break
+                err = f"HTTP {r.status_code}"
+            except Exception as e:
+                err = str(e)[:120]
+            time.sleep(1)
+        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    return {"status": "sent", "results": results}
+
+
 _LAST_WARN_TG = {}  # {warn_key: ts} — 인스턴스 내 중복 발송 방지
 
 
@@ -2858,6 +2934,38 @@ def rsi_early_signal(closes, period=14, ma_period=14, window=4):
     return {"dir": None, "rsi": rsi, "ma": ma, "note": note}
 
 
+def rsi_50_signal(closes, period=14, ma_period=14, move_min=10.0, lookback=10):
+    """RSI 50선 돌파/이탈 신호 — SPY 5분봉 RSI-14 + 이동평균 동의.
+    James 관찰 (2026-11-28): RSI가 50 밑에서 못 뚫으면 하락 추세.
+    RSI가 30 미만에서 이동평균을 강하게 뚫고 오르면 상승, 이동평균을
+    뚫고 내려가면서 50 밑으로 강하게 뚫으면 하락 (50% 이상 확률).
+    조기 경보보다 늦지만 더 확실한 모멘텀 전환 확인.
+    횡보장에서 RSI가 50 근처를 오가며 오보를 내는 걸 막기 위해, 50을
+    넘는 움직임이 최근 저점/고점 대비 10pt 이상인 '강한' 이동일 때만 발동.
+    returns {"dir": "up"|"down"|None, "rsi": float, "ma": float|None, "note": str}
+    - dir up: RSI가 50을 위로 돌파 (직전 봉 50 이하 → 지금 50 위) + RSI > MA
+      + 최근 저점 대비 10pt 이상 상승.
+    - dir down: RSI가 50을 아래로 이탈 (직전 봉 50 이상 → 지금 50 미만) + RSI < MA
+      + 최근 고점 대비 10pt 이상 하락."""
+    rs = rsi_series(closes, period=period)
+    if len(rs) < 2:
+        return {"dir": None, "rsi": 50.0, "ma": None, "note": ""}
+    rsi, prev = rs[-1], rs[-2]
+    ma = None
+    if len(rs) >= ma_period:
+        ma = round(sum(rs[-ma_period:]) / ma_period, 1)
+    if ma is None:
+        return {"dir": None, "rsi": rsi, "ma": ma, "note": ""}
+    recent = rs[-lookback:] if len(rs) >= lookback else rs
+    if prev <= 50 < rsi and rsi > ma and (rsi - min(recent)) >= move_min:
+        return {"dir": "up", "rsi": rsi, "ma": ma,
+                "note": f"RSI 50 돌파 ({prev:.0f}→{rsi:.0f})"}
+    if prev >= 50 > rsi and rsi < ma and (max(recent) - rsi) >= move_min:
+        return {"dir": "down", "rsi": rsi, "ma": ma,
+                "note": f"RSI 50 이탈 ({prev:.0f}→{rsi:.0f})"}
+    return {"dir": None, "rsi": rsi, "ma": ma, "note": ""}
+
+
 def parse_schwab_chain(data, exp_date):
     contracts = []
     for side, mkey in (("C", "callExpDateMap"), ("P", "putExpDateMap")):
@@ -4006,13 +4114,24 @@ def check_shock(request: Request):
                 early_tg = send_telegram_early_alert(_sig, spx_p)
         except Exception as e:
             early_tg = {"error": str(e)[:120]}
+        # RSI 50선 돌파/이탈 (2026-11-28, James 관찰): 조기 경보보다 늦지만
+        # 더 확실한 모멘텀 전환 확인. 50을 뚫으면 상승, 50 밑으로 떨어지면 하락.
+        fifty_tg = {}
+        try:
+            _closes50 = [c["c"] for c in spy_5m_bars] if spy_5m_bars else []
+            _sig50 = rsi_50_signal(_closes50)
+            if _sig50.get("dir"):
+                fifty_tg = send_telegram_50_alert(_sig50, spx_p)
+        except Exception as e:
+            fifty_tg = {"error": str(e)[:120]}
         if shock_alert and shock_alert.get("active"):
             tg = send_telegram_shock_alert(shock_alert, spx_p)
             return {"status": "checked", "alert": shock_alert.get("title"), "telegram": tg,
                     "leader": leader, "reversal": rev_tg, "early_warning": early_tg,
+                    "fifty": fifty_tg,
                     "now_et": now_et.strftime("%m/%d %H:%M ET")}
         return {"status": "checked", "alert": None, "leader": leader, "reversal": rev_tg,
-                "early_warning": early_tg,
+                "early_warning": early_tg, "fifty": fifty_tg,
                 "now_et": now_et.strftime("%m/%d %H:%M ET")}
     except Exception as e:
         return {"status": "error", "reason": str(e)[:200]}
