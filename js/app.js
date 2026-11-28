@@ -270,6 +270,7 @@ async function fetchRealMarketData(force = false, part = 'full') {
             () => renderEconEvents(data.econ_events),
             () => renderOvernight(data.overnight),
             () => renderRsi(data.rsi),
+            () => renderRsiChart(data.rsi_chart),
             () => {
                 const vp = data.volume_profile;
                 setText('val-price', vp ? vp.val : null); setText('poc-price', vp ? vp.poc : null); setText('vah-price', vp ? vp.vah : null);
