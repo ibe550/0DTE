@@ -122,6 +122,54 @@ function renderRsi(r) {
     badge.innerText = `RSI ${val} (${statusText})`;
 }
 
+// RSI 차트 (2026-11-27, James 요청 — 전화기 TradingView RSI 패널 수준).
+// SPY 5분봉 RSI-14 선 + 14일 이동평균(노란선) + 30/70 기준선 + 과매도/과매수 음영.
+// CVD 차트와 같은 SVG 방식이라 리소스 추가 없음. 데이터 없으면 숨김.
+function renderRsiChart(rc) {
+    const wrap = $('rsi-chart-wrap');
+    const path = $('rsi-chart-path');
+    const maPath = $('rsi-chart-ma-path');
+    const valEl = $('rsi-chart-val');
+    const xEl = $('rsi-chart-x');
+    if (!wrap || !path) return;
+    const s = (rc && Array.isArray(rc.series)) ? rc.series : [];
+    if (s.length < 2) { wrap.style.display = 'none'; return; }
+    wrap.style.display = '';
+    // 좌표: x 35~495, y = 110 - RSI (0→110, 100→10). 70→40, 50→60, 30→80.
+    const x0 = 35, x1 = 495, yOf = (v) => 110 - Math.max(0, Math.min(100, v));
+    const step = (x1 - x0) / (s.length - 1);
+    let d = '';
+    for (let i = 0; i < s.length; i++) {
+        const x = (x0 + step * i).toFixed(1), y = yOf(s[i]).toFixed(1);
+        d += (i === 0 ? `M ${x} ${y}` : ` L ${x} ${y}`);
+    }
+    path.setAttribute('d', d);
+    // 이동평균선 (14봉 SMA, TradingView 노란선과 같은 기준).
+    if (maPath) {
+        let md = '';
+        for (let i = 13; i < s.length; i++) {
+            let sum = 0;
+            for (let j = i - 13; j <= i; j++) sum += s[j];
+            const x = (x0 + step * i).toFixed(1), y = yOf(sum / 14).toFixed(1);
+            md += (md === '' ? `M ${x} ${y}` : ` L ${x} ${y}`);
+        }
+        maPath.setAttribute('d', md);
+    }
+    // 현재값 + 상태 색.
+    const cur = s[s.length - 1];
+    if (valEl) {
+        valEl.textContent = `RSI ${cur.toFixed(1)}` + (cur >= 70 ? ' (과매수)' : cur <= 30 ? ' (과매도)' : '');
+        valEl.className = 'text-[10px] sm:text-xs font-mono font-bold ' +
+            (cur >= 70 ? 'text-rose-300' : cur <= 30 ? 'text-emerald-300' : 'text-violet-300');
+    }
+    // x축 시간 라벨 (처음/25%/50%/75%/마지막).
+    if (xEl) {
+        const times = (rc && Array.isArray(rc.times)) ? rc.times : [];
+        const idx = [0, 0.25, 0.5, 0.75, 1].map(f => Math.min(s.length - 1, Math.round(f * (s.length - 1))));
+        xEl.innerHTML = idx.map(i => `<span>${(times[i] || '')}</span>`).join('');
+    }
+}
+
 // ─────────────────────────────────────────────────────────────
 // 장중 쇼크 소리 알림 (Web Audio API, 외부 파일 불필요)
 // 브라우저 정책상 사용자 제스처 후에만 동작 → 헤더 🔊 토글로 활성화
