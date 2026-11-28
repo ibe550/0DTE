@@ -522,6 +522,83 @@ def send_telegram_reversal_alert(flip, spx_price):
     return {"status": "sent", "results": results}
 
 
+_LAST_EARLY_TG = {}  # {direction: ts} — 인스턴스 내 중복 발송 방지 (30분 쿨다운)
+
+
+def send_telegram_early_alert(sig, spx_price):
+    """RSI 조기 경보 텔레그램 — RSI 전환 + 이동평균 동의. 확정 전환이 아님.
+    반등/하락 시작 신호라 오보가 있을 수 있다 (메시지에 명시).
+    대시보드에서 발송 (봇이 아님, 2026-11-28 James 요청).
+    같은 방향은 30분에 1회만 (KV + 메모리 이중 가드)."""
+    if _is_market_holiday():
+        return {"status": "skipped", "reason": "휴장일"}
+    if not sig or not sig.get("dir"):
+        return {"status": "skipped", "reason": "조기 신호 없음"}
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_ids_raw = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_ids_raw:
+        return {"status": "error", "reason": "환경변수 누락"}
+
+    direction = sig["dir"]
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    now_ts = time.time()
+    kv_key = f"early-tg:{today}:{direction}"
+    # 30분 쿨다운 (같은 방향 오보 연발 방지).
+    if _LAST_EARLY_TG.get(direction) and now_ts - _LAST_EARLY_TG[direction] < 1800:
+        return {"status": "skipped", "reason": "쿨다운 중 (메모리)"}
+    if KV_AVAILABLE:
+        try:
+            last = kv_get(kv_key)
+            if last and now_ts - float(last) < 1800:
+                _LAST_EARLY_TG[direction] = now_ts
+                return {"status": "skipped", "reason": "쿨다운 중 (KV)"}
+        except Exception:
+            pass
+    _LAST_EARLY_TG[direction] = now_ts
+    if KV_AVAILABLE:
+        try:
+            kv_set(kv_key, str(now_ts), ex_seconds=36 * 3600)
+        except Exception:
+            pass
+
+    dir_txt = "반등" if direction == "up" else "하락"
+    arrow = "📈" if direction == "up" else "📉"
+    price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
+    now_str = datetime.now(ET).strftime("%H:%M")
+    msg = (
+        f"⚡ [조기 경보 — {dir_txt} 신호]\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"{arrow} {sig.get('note')}\n"
+        f"📍 SPX 현재가: {price_str}\n"
+        f"⏱ 신호 시각: {now_str} ET\n"
+        f"📊 RSI {sig['rsi']:.1f} · 이동평균 {sig['ma']:.1f}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"확정 전환은 아직 아님 — {dir_txt} 시작만 알림\n"
+        f"SPX 0DTE DEFENDER Realtime Alert"
+    )
+
+    chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
+    results = []
+    for cid in chat_ids:
+        ok, err = False, None
+        for _ in range(2):
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": cid, "text": msg},
+                    timeout=4,
+                )
+                if r.status_code == 200:
+                    ok = True
+                    break
+                err = f"HTTP {r.status_code}"
+            except Exception as e:
+                err = str(e)[:120]
+            time.sleep(1)
+        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    return {"status": "sent", "results": results}
+
+
 _LAST_WARN_TG = {}  # {warn_key: ts} — 인스턴스 내 중복 발송 방지
 
 
@@ -2750,6 +2827,37 @@ def rsi_series(closes, period=14):
     return out
 
 
+def rsi_early_signal(closes, period=14, ma_period=14, window=4):
+    """RSI 조기 경보 신호 — SPY 5분봉 RSI-14 전환 + 이동평균 동의.
+    봇의 rsi_turn + rsi_ma_state와 같은 기준 (2026-11-28, James 요청).
+    대시보드에서 발송 (봇이 아님). 확정 전환이 아니라 반등/하락 시작 신호라
+    오보가 있을 수 있다.
+    returns {"dir": "up"|"down"|None, "rsi": float, "ma": float|None, "note": str}
+    - dir up: RSI가 과매도(<30)에서 30 위로 돌아섰고 RSI > MA.
+    - dir down: RSI가 과매수(>70)에서 70 아래로 돌아섰고 RSI < MA."""
+    rs = rsi_series(closes, period=period)
+    if not rs:
+        return {"dir": None, "rsi": 50.0, "ma": None, "note": ""}
+    rsi = rs[-1]
+    recent = rs[-window:] if len(rs) >= window else rs
+    # 이동평균 (14봉 SMA) — RSI 시리즈의 최근 ma_period개 평균.
+    ma = None
+    if len(rs) >= ma_period:
+        ma = round(sum(rs[-ma_period:]) / ma_period, 1)
+    turn, note = None, ""
+    if rsi > 30 and min(recent) < 30:
+        turn, note = "up", f"RSI 과매도 반전 ({min(recent):.0f}→{rsi:.0f})"
+    elif rsi < 70 and max(recent) > 70:
+        turn, note = "down", f"RSI 과매수 반전 ({max(recent):.0f}→{rsi:.0f})"
+    if not turn or ma is None:
+        return {"dir": None, "rsi": rsi, "ma": ma, "note": note}
+    if turn == "up" and rsi > ma:
+        return {"dir": "up", "rsi": rsi, "ma": ma, "note": note}
+    if turn == "down" and rsi < ma:
+        return {"dir": "down", "rsi": rsi, "ma": ma, "note": note}
+    return {"dir": None, "rsi": rsi, "ma": ma, "note": note}
+
+
 def parse_schwab_chain(data, exp_date):
     contracts = []
     for side, mkey in (("C", "callExpDateMap"), ("P", "putExpDateMap")):
@@ -3887,11 +3995,24 @@ def check_shock(request: Request):
                 rev_tg["invalidation"] = send_telegram_invalidation_alert(reversal_c["new_invalidation"], spx_p)
         except Exception as e:
             rev_tg = {"error": str(e)[:120]}
+        # RSI 조기 경보 (2026-11-28, James 요청 — 대시보드에서 발송, 봇이 아님):
+        # RSI 전환 + 이동평균 동의. 확정 전환이 아니라 반등/하락 시작 신호.
+        # check-shock 크론(5분 간격)에서만 체크 — 브라우저 폴링 경로에는 안 넣음.
+        early_tg = {}
+        try:
+            _closes = [c["c"] for c in spy_5m_bars] if spy_5m_bars else []
+            _sig = rsi_early_signal(_closes)
+            if _sig.get("dir"):
+                early_tg = send_telegram_early_alert(_sig, spx_p)
+        except Exception as e:
+            early_tg = {"error": str(e)[:120]}
         if shock_alert and shock_alert.get("active"):
             tg = send_telegram_shock_alert(shock_alert, spx_p)
             return {"status": "checked", "alert": shock_alert.get("title"), "telegram": tg,
-                    "leader": leader, "reversal": rev_tg, "now_et": now_et.strftime("%m/%d %H:%M ET")}
+                    "leader": leader, "reversal": rev_tg, "early_warning": early_tg,
+                    "now_et": now_et.strftime("%m/%d %H:%M ET")}
         return {"status": "checked", "alert": None, "leader": leader, "reversal": rev_tg,
+                "early_warning": early_tg,
                 "now_et": now_et.strftime("%m/%d %H:%M ET")}
     except Exception as e:
         return {"status": "error", "reason": str(e)[:200]}
