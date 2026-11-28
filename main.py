@@ -4346,6 +4346,16 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
                 # RSI[i] ↔ candle _c5[14+i]. 뒤 100개만 차트에 쓴다.
                 _n = 100
                 _vals = _rs5[-_n:]
+                # 이동평균선 (14봉 SMA): 전체 RSI 시리즈로 계산해야 차트 처음부터
+                # 그릴 수 있다. 표시 구간(뒤 100개)만으로 계산하면 앞 14봉이 비어
+                # 이동평균선이 늦게 시작한다 (2026-11-28 James 지적).
+                _ma_full = []
+                for _i in range(len(_rs5)):
+                    if _i >= 13:
+                        _ma_full.append(round(sum(_rs5[_i - 13:_i + 1]) / 14, 1))
+                    else:
+                        _ma_full.append(None)
+                _ma = _ma_full[-len(_vals):]
                 _tc = _c5[-len(_vals):]
                 _times = []
                 for _c in _tc:
@@ -4356,6 +4366,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
                 rsi_chart = {
                     "tf": "5m", "period": 14,
                     "series": [round(float(v), 1) for v in _vals],
+                    "ma": _ma,
                     "times": _times,
                     "source": "SPY 5m · Wilder RSI(14)",
                 }
