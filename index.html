@@ -595,6 +595,27 @@
                 </div>
             </div>
         </div>
+        <!-- RSI 차트 (2026-11-27, James 요청 — 전화기 TradingView RSI 패널 수준) -->
+        <div id="rsi-chart-wrap" class="mb-2" style="display:none">
+            <div class="flex justify-between items-center mb-1 px-0.5">
+                <span class="text-[10px] sm:text-xs font-bold text-slate-300">RSI 14 · SPY 5분봉</span>
+                <span id="rsi-chart-val" class="text-[10px] sm:text-xs font-mono font-bold text-violet-300">--</span>
+            </div>
+            <svg id="rsi-chart-svg" class="w-full h-32 sm:h-36 md:h-40 lg:h-44" viewBox="0 0 500 120" preserveAspectRatio="none">
+                <rect x="35" y="10" width="460" height="30" fill="rgba(244,63,94,0.07)"/>
+                <rect x="35" y="80" width="460" height="30" fill="rgba(244,63,94,0.10)"/>
+                <line x1="35" y1="40" x2="495" y2="40" stroke="#334155" stroke-dasharray="2,3" stroke-width="0.8"/>
+                <line x1="35" y1="60" x2="495" y2="60" stroke="#1e293b" stroke-dasharray="2,3" stroke-width="0.8"/>
+                <line x1="35" y1="80" x2="495" y2="80" stroke="#334155" stroke-dasharray="2,3" stroke-width="0.8"/>
+                <text x="30" y="43" fill="#64748b" font-size="8" text-anchor="end">70</text>
+                <text x="30" y="63" fill="#64748b" font-size="8" text-anchor="end">50</text>
+                <text x="30" y="83" fill="#64748b" font-size="8" text-anchor="end">30</text>
+                <text x="30" y="113" fill="#64748b" font-size="8" text-anchor="end">0</text>
+                <path id="rsi-chart-ma-path" d="" fill="none" stroke="#facc15" stroke-width="1.4"/>
+                <path id="rsi-chart-path" d="" fill="none" stroke="#a78bfa" stroke-width="2"/>
+            </svg>
+            <div id="rsi-chart-x" class="flex justify-between text-[8px] sm:text-[9px] text-slate-500 font-mono mt-0.5 px-0.5"></div>
+        </div>
         <div class="flex justify-between text-[9px] sm:text-xs text-slate-500 mb-2 font-mono gap-2">
             <span id="dir-source" class="truncate">Source --</span>
             <span class="whitespace-nowrap">시간봉 일치도 <span id="tf-match-pct">--</span>%</span>
