@@ -4331,6 +4331,37 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
                 "source": f"{spx_r['source']} · Wilder RSI(14)",
             }
 
+    # RSI 차트 (2026-11-27, James 요청 — 전화기 TradingView RSI 패널 수준):
+    # SPY 5분봉 RSI-14 시리즈. 봇 진입 게이트(rsi_turn)와 같은 기준.
+    # 백엔드가 이미 가진 5분봉으로 계산만 해서 보내므로 추가 비용 없음
+    # (새 API 호출·새 데이터 없음, 응답에 숫자 ~100개만 추가).
+    rsi_chart = None
+    try:
+        _spy5 = spy_all_c.get("5m") if isinstance(spy_all_c, dict) else None
+        if _spy5 and _spy5.get("candles"):
+            _c5 = _spy5["candles"]
+            _rs5 = rsi_series([c["c"] for c in _c5])
+            if _rs5:
+                # RSI 값은 closes[14]부터 나오므로, 값과 시간은 뒤에서 맞춘다.
+                # RSI[i] ↔ candle _c5[14+i]. 뒤 100개만 차트에 쓴다.
+                _n = 100
+                _vals = _rs5[-_n:]
+                _tc = _c5[-len(_vals):]
+                _times = []
+                for _c in _tc:
+                    try:
+                        _times.append(datetime.fromtimestamp(int(_c["t"]), ET).strftime("%H:%M"))
+                    except Exception:
+                        _times.append("")
+                rsi_chart = {
+                    "tf": "5m", "period": 14,
+                    "series": [round(float(v), 1) for v in _vals],
+                    "times": _times,
+                    "source": "SPY 5m · Wilder RSI(14)",
+                }
+    except Exception:
+        rsi_chart = None
+
     tf_results, tf_sources = {}, {}
     for k in ("1h", "15m", "5m", "1m"):
         d = spy_all_c.get(k)
@@ -4412,6 +4443,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         "volume_profile": vp,
         "gex": gex,
         "rsi": rsi,
+        "rsi_chart": rsi_chart,
         "cvd": cvd,
         "cvd_overnight": cvd_overnight,
         "direction": direction,
