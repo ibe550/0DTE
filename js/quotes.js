@@ -145,13 +145,25 @@ function renderRsiChart(rc) {
     }
     path.setAttribute('d', d);
     // 이동평균선 (14봉 SMA, TradingView 노란선과 같은 기준).
+    // 백엔드가 전체 RSI 시리즈로 계산해서 보내주면 차트 처음부터 그릴 수 있다.
+    // (표시 구간만으로 계산하면 앞 14봉이 비어서 늦게 시작한다 — 2026-11-28 수정)
     if (maPath) {
+        const ma = (rc && Array.isArray(rc.ma)) ? rc.ma : null;
         let md = '';
-        for (let i = 13; i < s.length; i++) {
-            let sum = 0;
-            for (let j = i - 13; j <= i; j++) sum += s[j];
-            const x = (x0 + step * i).toFixed(1), y = yOf(sum / 14).toFixed(1);
-            md += (md === '' ? `M ${x} ${y}` : ` L ${x} ${y}`);
+        if (ma) {
+            for (let i = 0; i < ma.length && i < s.length; i++) {
+                if (ma[i] == null) continue;
+                const x = (x0 + step * i).toFixed(1), y = yOf(ma[i]).toFixed(1);
+                md += (md === '' ? `M ${x} ${y}` : ` L ${x} ${y}`);
+            }
+        } else {
+            // 구버전 백엔드 fallback: 표시 구간만으로 계산 (앞 14봉 빔).
+            for (let i = 13; i < s.length; i++) {
+                let sum = 0;
+                for (let j = i - 13; j <= i; j++) sum += s[j];
+                const x = (x0 + step * i).toFixed(1), y = yOf(sum / 14).toFixed(1);
+                md += (md === '' ? `M ${x} ${y}` : ` L ${x} ${y}`);
+            }
         }
         maPath.setAttribute('d', md);
     }
