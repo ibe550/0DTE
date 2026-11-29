@@ -2966,6 +2966,70 @@ def rsi_50_signal(closes, period=14, ma_period=14, move_min=10.0, lookback=10):
     return {"dir": None, "rsi": rsi, "ma": ma, "note": ""}
 
 
+def rsi_divergences(candles, period=14, pivot=2, max_each=2):
+    """RSI 다이버전스 (Bull/Bear) — SPY 5분봉 가격 저점/고점 vs RSI 저점/고점.
+    TradingView RSI 패널의 Bull/Bear 라벨과 같은 기준 (2026-11-29, James 요청).
+    - Bull (강세 다이버전스): 가격은 더 낮은 저점, RSI는 더 높은 저점.
+      하락 힘이 약해졌다는 뜻, 반등 가능 신호 (확정 아님).
+    - Bear (약세 다이버전스): 가격은 더 높은 고점, RSI는 더 낮은 고점.
+      상승 힘이 약해졌다는 뜻, 하락 가능 신호 (확정 아님).
+    피벗: 앞뒤 pivot봉보다 낮음/높은 봉 (pivot=2, 5봉 창). RSI 피벗은
+    가격 피벗과 ±2봉 안에서 매칭. 차트 표시용이라 거래·알림에는 영향 없음.
+    returns [{"type": "bull"|"bear", "idx": int, "rsi": float}] — idx는
+    RSI 시리즈(전체) 안의 인덱스. 종류별 최근 max_each개까지."""
+    closes = [c["c"] for c in candles]
+    lows = [c["l"] for c in candles]
+    highs = [c["h"] for c in candles]
+    rs = rsi_series(closes, period=period)
+    if len(rs) < 10:
+        return []
+    # RSI[i] ↔ candle[i+14]. RSI와 같은 길이로 자른다.
+    n = len(rs)
+    _l = lows[period:period + n]
+    _h = highs[period:period + n]
+
+    def pivots(vals, kind):
+        out = []
+        for i in range(pivot, len(vals) - pivot):
+            w = vals[i - pivot:i + pivot + 1]
+            if kind == "low" and vals[i] == min(w):
+                out.append(i)
+            elif kind == "high" and vals[i] == max(w):
+                out.append(i)
+        return out
+
+    def nearest_rsi_pivot(r_pivots, price_idx, tol=2):
+        best = None
+        for ri in r_pivots:
+            if abs(ri - price_idx) <= tol:
+                if best is None or abs(ri - price_idx) < abs(best - price_idx):
+                    best = ri
+        return best
+
+    p_lows = pivots(_l, "low")
+    p_highs = pivots(_h, "high")
+    r_lows = pivots(rs, "low")
+    r_highs = pivots(rs, "high")
+    bulls, bears = [], []
+    # Bull: 연속된 두 가격 저점 중, 나중 저점이 더 낮고 RSI 저점은 더 높음.
+    for k in range(len(p_lows) - 1):
+        p1, p2 = p_lows[k], p_lows[k + 1]
+        r1 = nearest_rsi_pivot(r_lows, p1)
+        r2 = nearest_rsi_pivot(r_lows, p2)
+        if r1 is not None and r2 is not None and _l[p2] < _l[p1] and rs[r2] > rs[r1]:
+            bulls.append({"type": "bull", "idx": p2, "rsi": round(rs[r2], 1)})
+    # Bear: 연속된 두 가격 고점 중, 나중 고점이 더 높고 RSI 고점은 더 낮음.
+    for k in range(len(p_highs) - 1):
+        p1, p2 = p_highs[k], p_highs[k + 1]
+        r1 = nearest_rsi_pivot(r_highs, p1)
+        r2 = nearest_rsi_pivot(r_highs, p2)
+        if r1 is not None and r2 is not None and _h[p2] > _h[p1] and rs[r2] < rs[r1]:
+            bears.append({"type": "bear", "idx": p2, "rsi": round(rs[r2], 1)})
+    out = bulls[-max_each:] + bears[-max_each:]
+    out.sort(key=lambda d: d["idx"])
+    return out
+
+
 def parse_schwab_chain(data, exp_date):
     contracts = []
     for side, mkey in (("C", "callExpDateMap"), ("P", "putExpDateMap")):
@@ -4603,11 +4667,25 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
                         _times.append(datetime.fromtimestamp(int(_c["t"]), ET).strftime("%H:%M"))
                     except Exception:
                         _times.append("")
+                # RSI 다이버전스 (Bull/Bear 라벨, 2026-11-29 James 요청).
+                # rsi_divergences의 idx는 전체 RSI 시리즈 기준이라 차트
+                # 표시 구간(뒤 100개) 기준으로 변환. 구간 밖은 제외.
+                _divs = []
+                try:
+                    _off = len(_rs5) - len(_vals)
+                    for _d in rsi_divergences(_c5):
+                        _ci = _d["idx"] - _off
+                        if 0 <= _ci < len(_vals):
+                            _divs.append({"type": _d["type"], "idx": _ci,
+                                          "rsi": _d["rsi"]})
+                except Exception:
+                    _divs = []
                 rsi_chart = {
                     "tf": "5m", "period": 14,
                     "series": [round(float(v), 1) for v in _vals],
                     "ma": _ma,
                     "times": _times,
+                    "divergences": _divs,
                     "source": "SPY 5m · Wilder RSI(14)",
                 }
     except Exception:
