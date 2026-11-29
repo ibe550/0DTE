@@ -167,6 +167,40 @@ function renderRsiChart(rc) {
         }
         maPath.setAttribute('d', md);
     }
+    // RSI 다이버전스 라벨 (Bull/Bear, 2026-11-29). 차트 표시만, 거래·알림 영향 없음.
+    const divG = $('rsi-chart-div');
+    if (divG) {
+        // SVG 네임스페이스로 만든다 (innerHTML은 SVG에서 동작이 불안정).
+        const NS = 'http://www.w3.org/2000/svg';
+        while (divG.firstChild) divG.removeChild(divG.firstChild);
+        const divs = (rc && Array.isArray(rc.divergences)) ? rc.divergences : [];
+        for (const dv of divs) {
+            if (typeof dv.idx !== 'number' || dv.idx < 0 || dv.idx >= s.length) continue;
+            const x = x0 + step * dv.idx;
+            const y = yOf(dv.rsi != null ? dv.rsi : s[dv.idx]);
+            const isBull = dv.type === 'bull';
+            const color = isBull ? '#22c55e' : '#f43f5e';
+            // 피벗 점 표시.
+            const dot = document.createElementNS(NS, 'circle');
+            dot.setAttribute('cx', x.toFixed(1));
+            dot.setAttribute('cy', y.toFixed(1));
+            dot.setAttribute('r', '2.5');
+            dot.setAttribute('fill', color);
+            divG.appendChild(dot);
+            // 라벨 (Bull은 저점 아래, Bear는 고점 위). 화면 밖으로 안 나가게 고정.
+            const ly = Math.max(12, Math.min(115, isBull ? y + 14 : y - 8));
+            const lx = Math.max(45, Math.min(455, x));
+            const t = document.createElementNS(NS, 'text');
+            t.setAttribute('x', lx.toFixed(1));
+            t.setAttribute('y', ly.toFixed(1));
+            t.setAttribute('fill', color);
+            t.setAttribute('font-size', '10');
+            t.setAttribute('font-weight', 'bold');
+            t.setAttribute('text-anchor', 'middle');
+            t.textContent = isBull ? 'Bull' : 'Bear';
+            divG.appendChild(t);
+        }
+    }
     // 현재값 + 상태 색.
     const cur = s[s.length - 1];
     if (valEl) {
