@@ -208,11 +208,25 @@ function renderRsiChart(rc) {
         valEl.className = 'text-[10px] sm:text-xs font-mono font-bold ' +
             (cur >= 70 ? 'text-rose-300' : cur <= 30 ? 'text-emerald-300' : 'text-violet-300');
     }
-    // x축 시간 라벨 (처음/25%/50%/75%/마지막).
+    // x축 시간 라벨 — 30분 간격 (2026-11-30 James 요청: 기존 5개는 너무 띄엄띄엄).
+    // 30분 간격이면 전화기 폭에서 인접 라벨이 겹치므로(간격 ~19px < 라벨 폭 ~24px),
+    // 두 줄로 번갈아 배치한다 (행당 간격 ~38px). 각 라벨은 차트 x좌표에 정확히 맞춘다.
     if (xEl) {
         const times = (rc && Array.isArray(rc.times)) ? rc.times : [];
-        const idx = [0, 0.25, 0.5, 0.75, 1].map(f => Math.min(s.length - 1, Math.round(f * (s.length - 1))));
-        xEl.innerHTML = idx.map(i => `<span>${(times[i] || '')}</span>`).join('');
+        const sel = [];
+        for (let i = 0; i < s.length; i++) {
+            const t = times[i] || '';
+            if (t.endsWith(':00') || t.endsWith(':30')) sel.push(i);
+        }
+        // 처음/마지막도 포함 (범위 표시).
+        if (!sel.includes(0)) sel.unshift(0);
+        const last = s.length - 1;
+        if (!sel.includes(last)) sel.push(last);
+        xEl.innerHTML = sel.map((i, k) => {
+            const pct = ((x0 + step * i) / 500 * 100).toFixed(2);
+            const top = (k % 2 === 0) ? '0' : '11px';
+            return `<span style="position:absolute;left:${pct}%;top:${top};transform:translateX(-50%);white-space:nowrap;">${times[i] || ''}</span>`;
+        }).join('');
     }
 }
 
