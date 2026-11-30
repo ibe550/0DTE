@@ -287,7 +287,7 @@
         </script>
 
 
-    <!-- 5. VOLUME PROFILE -->
+    <!-- 5. VOLUME PROFILE (기본 접힘 — 2026-11-29 James 요청: 잘 안 봐서 hide, 버튼으로 펼침) -->
     <div class="card p-2 sm:p-2.5 lg:p-3.5 mb-2 lg:mb-3">
         <div class="flex justify-between items-start mb-1.5 gap-2">
             <h2 class="text-[10px] sm:text-xs lg:text-sm font-bold text-emerald-400 tracking-wide">VOLUME PROFILE · SPX</h2>
@@ -296,6 +296,8 @@
                 <span class="text-slate-500 font-mono text-[8px] lg:text-[10px]" id="vp-timestamp">--</span>
             </div>
         </div>
+        <button id="vp-toggle" onclick="toggleVp()" class="w-full text-left text-[10px] sm:text-xs text-slate-400 hover:text-slate-200 py-1 px-0.5">▶ 펼쳐보기</button>
+        <div id="vp-body" style="display:none">
         <div class="grid grid-cols-3 gap-1.5 sm:gap-2 text-center mb-1.5">
             <div class="bg-slate-900 p-1.5 sm:p-2 rounded border border-slate-800">
                 <div class="text-[8px] sm:text-[10px] lg:text-xs text-slate-400 mb-0.5">VAL</div>
@@ -311,6 +313,7 @@
             </div>
         </div>
         <div id="vp-hist" class="mt-1"></div>
+        </div>
     </div>
 
     <!-- 6. GEX & EM Range -->
