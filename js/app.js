@@ -204,6 +204,17 @@ function renderReversal(r) {
     else if (_revPrevConfAt === undefined) _revPrevConfAt = null;
 }
 
+// Volume Profile 접기/펼치기 (2026-11-29 James 요청: 기본 접힘, 버튼으로 펼침).
+// 데이터는 계속 로딩됨 (숨겨도 렌더링은 % 너비라 펼치면 바로 보임).
+function toggleVp() {
+    const body = document.getElementById('vp-body');
+    const btn = document.getElementById('vp-toggle');
+    if (!body || !btn) return;
+    const open = body.style.display === 'none';
+    body.style.display = open ? '' : 'none';
+    btn.textContent = open ? '▼ 접기' : '▶ 펼쳐보기';
+}
+
 function renderVpHist(vp) {
     const box = document.getElementById('vp-hist');
     if (!box) return;
