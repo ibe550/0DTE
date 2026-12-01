@@ -254,7 +254,7 @@ async function fetchRealMarketData(force = false, part = 'full') {
 
     try {
         const headers = (typeof authHeaders === 'function') ? authHeaders() : {};
-        const url = isQ ? `${API_URL}?part=quotes` : `${API_URL}?cvd_tf=${currentCvdTf}`;
+        const url = isQ ? `${API_URL}?part=quotes` : `${API_URL}?cvd_tf=${currentCvdTf}&rsi_tf=${currentCvdTf}`;
         const res = await fetch(url, { signal: ctrl.signal, headers: headers });
         if (res.status === 401) {
             if (mySeq === st.seq && typeof handleAuthExpired === 'function') handleAuthExpired();
