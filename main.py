@@ -4686,6 +4686,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
                     "ma": _ma,
                     "times": _times,
                     "divergences": _divs,
+                    "prices": [round(float(c["c"]), 2) for c in _tc],  # SPY 종가 (RSI 차트에 가격선 표시, 2026-12-01 James 요청 — CVD 차트 흰색 가격선처럼)
                     "source": "SPY 5m · Wilder RSI(14)",
                 }
     except Exception:
