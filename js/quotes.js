@@ -183,7 +183,10 @@ function renderRsiChart(rc) {
                 if (pr[i] > pmax) pmax = pr[i];
             }
             const pRange = pmax - pmin;
-            const yP = (v) => pRange > 0 ? 105 - ((v - pmin) / pRange) * 90 : 60;
+            // CVD 차트 흰색 가격선과 같은 정규화 (2026-12-01 James: 전체 높이로 그리면 너무 복잡함).
+            // 차트 높이의 62%만 쓰고 아래에서 12% 띄움 → 가격선이 가운데 밴드에 가만히 깔림.
+            // y = 110 - ((v-min)/range * 62 + 12). 최저→98, 최고→36.
+            const yP = (v) => pRange > 0 ? 110 - (((v - pmin) / pRange) * 62 + 12) : 67;
             const n = Math.min(pr.length, s.length);
             for (let i = 0; i < n; i++) {
                 const x = (x0 + step * i).toFixed(1), y = yP(pr[i]).toFixed(1);
