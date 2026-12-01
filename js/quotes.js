@@ -226,6 +226,16 @@ function renderRsiChart(rc) {
         if (sel.length === 0 || sel[0] - 0 >= 8) sel.unshift(0);
         const last = s.length - 1;
         if (sel.length === 0 || last - sel[sel.length - 1] >= 8) sel.push(last);
+        // 세로 흰색 점선 그리드 (2026-12-01 James 요청 — 거래량 차트처럼, 시간대를 알기 쉽게).
+        // 거래량 차트와 같은 스타일: stroke rgba(71,85,105,0.35), dasharray 2,3.
+        // 시간 라벨과 같은 위치(sel)에 그려서 선을 따라 내려가면 시간이 바로 보임.
+        const vGrid = $('rsi-chart-vgrid');
+        if (vGrid) {
+            vGrid.innerHTML = sel.map(i => {
+                const x = (x0 + step * i).toFixed(1);
+                return `<line x1="${x}" y1="10" x2="${x}" y2="110" stroke="rgba(71, 85, 105, 0.35)" stroke-width="1" stroke-dasharray="2,3" />`;
+            }).join('');
+        }
         xEl.innerHTML = sel.map(i => {
             const pct = ((x0 + step * i) / 500 * 100).toFixed(2);
             return `<span style="position:absolute;left:${pct}%;top:0;transform:translateX(-50%);white-space:nowrap;">${times[i] || ''}</span>`;
