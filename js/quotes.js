@@ -170,31 +170,8 @@ function renderRsiChart(rc) {
         }
         maPath.setAttribute('d', md);
     }
-    // SPY 가격선 (2026-12-01 James 요청 — CVD 차트 흰색 가격선처럼, 어느 시간대인지 쉽게 알 수 있게).
-    // RSI 눈금(0~100)이 아니라 가격 자체 범위로 정규화해서 그린다 (CVD 차트 가격선과 같은 방식).
-    const pricePath = $('rsi-chart-price-path');
-    if (pricePath) {
-        const pr = (rc && Array.isArray(rc.prices)) ? rc.prices : null;
-        let pd = '';
-        if (pr && pr.length >= 2) {
-            let pmin = pr[0], pmax = pr[0];
-            for (let i = 1; i < pr.length; i++) {
-                if (pr[i] < pmin) pmin = pr[i];
-                if (pr[i] > pmax) pmax = pr[i];
-            }
-            const pRange = pmax - pmin;
-            // CVD 차트 흰색 가격선과 같은 정규화 (2026-12-01 James: 전체 높이로 그리면 너무 복잡함).
-            // 차트 높이의 62%만 쓰고 아래에서 12% 띄움 → 가격선이 가운데 밴드에 가만히 깔림.
-            // y = 110 - ((v-min)/range * 62 + 12). 최저→98, 최고→36.
-            const yP = (v) => pRange > 0 ? 110 - (((v - pmin) / pRange) * 62 + 12) : 67;
-            const n = Math.min(pr.length, s.length);
-            for (let i = 0; i < n; i++) {
-                const x = (x0 + step * i).toFixed(1), y = yP(pr[i]).toFixed(1);
-                pd += (pd === '' ? `M ${x} ${y}` : ` L ${x} ${y}`);
-            }
-        }
-        pricePath.setAttribute('d', pd);
-    }
+    // SPY 가격선 제거 (2026-12-01 James: 이 흰색선은 필요없음 — 가격선 자체가 RSI 차트에 안 맞음).
+    // 백엔드가 보내는 rc.prices는 무시한다.
     // RSI 다이버전스 라벨 (Bull/Bear, 2026-11-29). 차트 표시만, 거래·알림 영향 없음.
     const divG = $('rsi-chart-div');
     if (divG) {
