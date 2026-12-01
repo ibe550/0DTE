@@ -119,7 +119,10 @@ function renderRsi(r) {
     else if (r.val >= 55) { statusText = '상승'; colorCls = 'bg-amber-950/70 text-amber-300 border-amber-800/60'; }
     else if (r.val <= 45) { statusText = '하락'; colorCls = 'bg-indigo-950/70 text-indigo-300 border-indigo-800/80'; }
     badge.className = `whitespace-nowrap shrink-0 font-mono px-1.5 py-0.5 rounded font-bold border ${colorCls} text-[10px] sm:text-xs lg:text-sm`;
-    badge.innerText = `RSI ${val} (${statusText})`;
+    // 시간봉 표시 (2026-11-30 James 요청: CVD 시간 선택에 따라 RSI도 바뀜 — 어느 봉인지 보이게).
+    const tf = (typeof window !== 'undefined' && window.currentCvdTf) ? window.currentCvdTf : '1h';
+    const tfLabel = tf === '1h' ? '1H' : tf;
+    badge.innerText = `RSI ${val} (${statusText}) · ${tfLabel}`;
 }
 
 // RSI 차트 (2026-11-27, James 요청 — 전화기 TradingView RSI 패널 수준).
