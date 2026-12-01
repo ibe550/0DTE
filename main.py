@@ -2966,14 +2966,16 @@ def rsi_50_signal(closes, period=14, ma_period=14, move_min=10.0, lookback=10):
     return {"dir": None, "rsi": rsi, "ma": ma, "note": ""}
 
 
-def rsi_divergences(candles, period=14, pivot=2, max_each=2):
+def rsi_divergences(candles, period=14, pivot=5, max_each=2):
     """RSI 다이버전스 (Bull/Bear) — SPY 5분봉 가격 저점/고점 vs RSI 저점/고점.
     TradingView RSI 패널의 Bull/Bear 라벨과 같은 기준 (2026-11-29, James 요청).
     - Bull (강세 다이버전스): 가격은 더 낮은 저점, RSI는 더 높은 저점.
       하락 힘이 약해졌다는 뜻, 반등 가능 신호 (확정 아님).
     - Bear (약세 다이버전스): 가격은 더 높은 고점, RSI는 더 낮은 고점.
       상승 힘이 약해졌다는 뜻, 하락 가능 신호 (확정 아님).
-    피벗: 앞뒤 pivot봉보다 낮음/높은 봉 (pivot=2, 5봉 창). RSI 피벗은
+    피벗: 앞뒤 pivot봉보다 낮음/높은 봉 (pivot=5, 11봉 창 — TradingView 다이버전스
+    지표와 같은 기준. pivot=2(5봉 창)는 잡음이 많아 아침 Bull을 놓치거나 가짜
+    Bear를 만들었음 — 2026-12-01 James 지적). RSI 피벗은
     가격 피벗과 ±2봉 안에서 매칭. 차트 표시용이라 거래·알림에는 영향 없음.
     returns [{"type": "bull"|"bear", "idx": int, "rsi": float}] — idx는
     RSI 시리즈(전체) 안의 인덱스. 종류별 최근 max_each개까지."""
