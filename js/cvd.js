@@ -82,7 +82,9 @@ function changeCvdTimeframe(tf) {
         .then(function(d) {
             if (d && d.cvd) {
                 renderCvd(d.cvd);
-            } else if (typeof fetchRealMarketData === 'function') {
+            }
+            // RSI 배지도 새 시간봉으로 바로 바꾸기 (2026-11-30: 30초 폴링까지 기다리면 안 바뀌는 줄 앎).
+            if (typeof fetchRealMarketData === 'function') {
                 fetchRealMarketData(true);
             }
         })
