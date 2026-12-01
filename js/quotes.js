@@ -170,6 +170,28 @@ function renderRsiChart(rc) {
         }
         maPath.setAttribute('d', md);
     }
+    // SPY 가격선 (2026-12-01 James 요청 — CVD 차트 흰색 가격선처럼, 어느 시간대인지 쉽게 알 수 있게).
+    // RSI 눈금(0~100)이 아니라 가격 자체 범위로 정규화해서 그린다 (CVD 차트 가격선과 같은 방식).
+    const pricePath = $('rsi-chart-price-path');
+    if (pricePath) {
+        const pr = (rc && Array.isArray(rc.prices)) ? rc.prices : null;
+        let pd = '';
+        if (pr && pr.length >= 2) {
+            let pmin = pr[0], pmax = pr[0];
+            for (let i = 1; i < pr.length; i++) {
+                if (pr[i] < pmin) pmin = pr[i];
+                if (pr[i] > pmax) pmax = pr[i];
+            }
+            const pRange = pmax - pmin;
+            const yP = (v) => pRange > 0 ? 105 - ((v - pmin) / pRange) * 90 : 60;
+            const n = Math.min(pr.length, s.length);
+            for (let i = 0; i < n; i++) {
+                const x = (x0 + step * i).toFixed(1), y = yP(pr[i]).toFixed(1);
+                pd += (pd === '' ? `M ${x} ${y}` : ` L ${x} ${y}`);
+            }
+        }
+        pricePath.setAttribute('d', pd);
+    }
     // RSI 다이버전스 라벨 (Bull/Bear, 2026-11-29). 차트 표시만, 거래·알림 영향 없음.
     const divG = $('rsi-chart-div');
     if (divG) {
