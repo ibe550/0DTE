@@ -1279,7 +1279,7 @@ ECON_TITLE_KR = {
     "Advance GDP q/q": "GDP 성장률 (속보치)",
     "FOMC Statement": "FOMC 성명서 발표",
     "Federal Funds Rate": "연준 기준금리 결정",
-    "FOMC Press Conference": "파월 의장 기자회견",
+    "FOMC Press Conference": "연준 의장 기자회견",
     "ISM Manufacturing PMI": "ISM 제조업 PMI",
     "ISM Services PMI": "ISM 서비스업 PMI",
     "Retail Sales m/m": "소매판매 (MoM)",
