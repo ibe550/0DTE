@@ -269,7 +269,13 @@ function renderCvdDirect(cvd) {
     safeSet('cvd-buy-pct', '▲ Buy ' + buyPctRound + '% (' + buyVolText + ')');
     safeSet('cvd-sell-pct', '▼ Sell ' + sellPctRound + '% (' + sellVolText + ')');
 
-    // 최근 30분/60분 매수/매도 % (2026-12-10: 세션 전체와 함께 표시)
+    // 최근 10분/30분/60분 매수/매도 % (2026-12-10: 세션 전체와 함께 표시)
+    if (cvd.buy_pct_10 !== undefined && cvd.buy_pct_10 !== null) {
+        var buyPct10 = Number(cvd.buy_pct_10);
+        var sellPct10 = (cvd.sell_pct_10 !== undefined && cvd.sell_pct_10 !== null) ? Number(cvd.sell_pct_10) : (100 - buyPct10);
+        safeSet('cvd-buy-pct-10', '▲ Buy ' + buyPct10 + '% (' + (cvd.buy_vol_10 || '--') + ')');
+        safeSet('cvd-sell-pct-10', '▼ Sell ' + sellPct10 + '% (' + (cvd.sell_vol_10 || '--') + ')');
+    }
     if (cvd.buy_pct_30 !== undefined && cvd.buy_pct_30 !== null) {
         var buyPct30 = Number(cvd.buy_pct_30);
         var sellPct30 = (cvd.sell_pct_30 !== undefined && cvd.sell_pct_30 !== null) ? Number(cvd.sell_pct_30) : (100 - buyPct30);
