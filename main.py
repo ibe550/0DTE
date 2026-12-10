@@ -2844,7 +2844,7 @@ def compute_cvd(candles, tf_key, source, symbol="SPY", now_et=None, vol_unit="sh
     def fmt_v(v):
         return f"{v/1e6:.2f}M" if v >= 1e6 else (f"{v/1e3:.1f}K" if v >= 1e3 else f"{v:.0f}")
 
-    # 최근 30분/60분 매수/매도 % (2026-12-10: 세션 전체와 함께 표시)
+    # 최근 10분/30분/60분 매수/매도 % (2026-12-10: 세션 전체와 함께 표시)
     # 마지막 봉 기준 각 창 이내 봉만 합산 (시계 기준, TF 무관)
     def recent_pct(seconds):
         rb = rs = 0.0
@@ -2862,6 +2862,7 @@ def compute_cvd(candles, tf_key, source, symbol="SPY", now_et=None, vol_unit="sh
             return bp, 100 - bp, fmt_v(rb), fmt_v(rs)
         return None, None, None, None
 
+    buy_pct_10, sell_pct_10, buy_vol_10, sell_vol_10 = recent_pct(600)
     buy_pct_30, sell_pct_30, buy_vol_30, sell_vol_30 = recent_pct(1800)
     buy_pct_60, sell_pct_60, buy_vol_60, sell_vol_60 = recent_pct(3600)
 
@@ -2874,6 +2875,8 @@ def compute_cvd(candles, tf_key, source, symbol="SPY", now_et=None, vol_unit="sh
         "aggregate_range": aggregate_range,
         "data_desc": f"{symbol} {prefix}{sess_label} · {source} · 체결 압력 CVD (BVC 추정치) · 단위: {unit_label}",
         "buy_pct": buy_pct, "sell_pct": sell_pct, "buy_vol": fmt_v(buy), "sell_vol": fmt_v(sell),
+        "buy_pct_10": buy_pct_10, "sell_pct_10": sell_pct_10,
+        "buy_vol_10": buy_vol_10, "sell_vol_10": sell_vol_10,
         "buy_pct_30": buy_pct_30, "sell_pct_30": sell_pct_30,
         "buy_vol_30": buy_vol_30, "sell_vol_30": sell_vol_30,
         "buy_pct_60": buy_pct_60, "sell_pct_60": sell_pct_60,
