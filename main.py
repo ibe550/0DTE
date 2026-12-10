@@ -196,7 +196,8 @@ REFRESH_TOKEN_TTL = 8 * 24 * 3600
 
 # ─────────────────────────────────────────────────────────────
 # 적응형 노이즈 구간 (2026-11-24) — 봇과 동일 로직, 대시보드 자체 계산
-#  - 매일 방향이 처음 잡힌 시각(세그먼트 확립 + ES CVD 동의 + 세그먼트 15분 유지)을 KV에 기록
+#  - 매일 방향이 처음 잡힌 시각(세그먼트 확립 + ES CVD 동의 + 세그먼트 30분 유지)을 KV에 기록
+#    (2026-12-10 변경: 15분 → 30분. 15분은 너무 일러서 10:00 뒤집힘이 09:45 잡힘으로 기록됨)
 #  - 최근 10일 중앙값이 다음 날 노이즈 구간 종료 시각 (09:45~10:30, 기록 없으면 10:30)
 #  - KV 쓰기는 하루 1회(첫 기록 시), 중앙값은 10개 이하 숫자라 폴링 부하 없음
 # ─────────────────────────────────────────────────────────────
@@ -205,11 +206,12 @@ NOISE_EARLY_MIN = 585   # 09:45
 NOISE_LATE_MIN = 630    # 10:30
 NOISE_WINDOW_DAYS = 10
 # 세그먼트 유지 시간 (분) — 방향이 잡혔다고 보려면 현재 세그먼트가 이 시간 이상
-# 유지돼야 한다. 봇 config의 settle_hold_min과 동일 (기본 15분, 환경변수로 변경 가능).
+# 유지돼야 한다. 기본 30분 (2026-12-10, 15분에서 변경), 환경변수로 변경 가능.
+# 참고: 봇 config의 settle_hold_min은 여전히 15분 — 대시보드만 30분으로 바꿈.
 try:
-    NOISE_SETTLE_HOLD_MIN = int(os.environ.get("NOISE_SETTLE_HOLD_MIN", "15") or 15)
+    NOISE_SETTLE_HOLD_MIN = int(os.environ.get("NOISE_SETTLE_HOLD_MIN", "30") or 30)
 except ValueError:
-    NOISE_SETTLE_HOLD_MIN = 15
+    NOISE_SETTLE_HOLD_MIN = 30
 _NOISE_SETTLE_CACHE = {"date": None, "entries": None}
 
 
