@@ -269,6 +269,20 @@ function renderCvdDirect(cvd) {
     safeSet('cvd-buy-pct', '▲ Buy ' + buyPctRound + '% (' + buyVolText + ')');
     safeSet('cvd-sell-pct', '▼ Sell ' + sellPctRound + '% (' + sellVolText + ')');
 
+    // 최근 30분/60분 매수/매도 % (2026-12-10: 세션 전체와 함께 표시)
+    if (cvd.buy_pct_30 !== undefined && cvd.buy_pct_30 !== null) {
+        var buyPct30 = Number(cvd.buy_pct_30);
+        var sellPct30 = (cvd.sell_pct_30 !== undefined && cvd.sell_pct_30 !== null) ? Number(cvd.sell_pct_30) : (100 - buyPct30);
+        safeSet('cvd-buy-pct-30', '▲ Buy ' + buyPct30 + '% (' + (cvd.buy_vol_30 || '--') + ')');
+        safeSet('cvd-sell-pct-30', '▼ Sell ' + sellPct30 + '% (' + (cvd.sell_vol_30 || '--') + ')');
+    }
+    if (cvd.buy_pct_60 !== undefined && cvd.buy_pct_60 !== null) {
+        var buyPct60 = Number(cvd.buy_pct_60);
+        var sellPct60 = (cvd.sell_pct_60 !== undefined && cvd.sell_pct_60 !== null) ? Number(cvd.sell_pct_60) : (100 - buyPct60);
+        safeSet('cvd-buy-pct-60', '▲ Buy ' + buyPct60 + '% (' + (cvd.buy_vol_60 || '--') + ')');
+        safeSet('cvd-sell-pct-60', '▼ Sell ' + sellPct60 + '% (' + (cvd.sell_vol_60 || '--') + ')');
+    }
+
     var barFill = document.getElementById('cvd-bar-fill');
     if (barFill) barFill.style.width = buyPctRound + '%';
     var sellFill = document.getElementById('cvd-sell-fill');
