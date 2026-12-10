@@ -2842,6 +2842,27 @@ def compute_cvd(candles, tf_key, source, symbol="SPY", now_et=None, vol_unit="sh
     def fmt_v(v):
         return f"{v/1e6:.2f}M" if v >= 1e6 else (f"{v/1e3:.1f}K" if v >= 1e3 else f"{v:.0f}")
 
+    # 최근 30분/60분 매수/매도 % (2026-12-10: 세션 전체와 함께 표시)
+    # 마지막 봉 기준 각 창 이내 봉만 합산 (시계 기준, TF 무관)
+    def recent_pct(seconds):
+        rb = rs = 0.0
+        for c in bars:
+            if c["t"] <= end_ts - seconds:
+                continue
+            if "buy_v" in c and "sell_v" in c and (c["buy_v"] + c["sell_v"]) > 0:
+                rb += c["buy_v"]; rs += c["sell_v"]
+            else:
+                b2, s2 = split_bar_volume(c)
+                rb += b2; rs += s2
+        rt = rb + rs
+        if rt > 0:
+            bp = int(round(rb / rt * 100))
+            return bp, 100 - bp, fmt_v(rb), fmt_v(rs)
+        return None, None, None, None
+
+    buy_pct_30, sell_pct_30, buy_vol_30, sell_vol_30 = recent_pct(1800)
+    buy_pct_60, sell_pct_60, buy_vol_60, sell_vol_60 = recent_pct(3600)
+
     return {
         "source": f"{source} {'· [전일 마감]' if is_prior else ''}",
         "data_time": datetime.fromtimestamp(end_ts, ET).strftime("%m/%d %H:%M:%S ET"),
@@ -2851,6 +2872,10 @@ def compute_cvd(candles, tf_key, source, symbol="SPY", now_et=None, vol_unit="sh
         "aggregate_range": aggregate_range,
         "data_desc": f"{symbol} {prefix}{sess_label} · {source} · 체결 압력 CVD (BVC 추정치) · 단위: {unit_label}",
         "buy_pct": buy_pct, "sell_pct": sell_pct, "buy_vol": fmt_v(buy), "sell_vol": fmt_v(sell),
+        "buy_pct_30": buy_pct_30, "sell_pct_30": sell_pct_30,
+        "buy_vol_30": buy_vol_30, "sell_vol_30": sell_vol_30,
+        "buy_pct_60": buy_pct_60, "sell_pct_60": sell_pct_60,
+        "buy_vol_60": buy_vol_60, "sell_vol_60": sell_vol_60,
         "recent_vol": fmt_v(bars[-1]["v"]), "total_vol": fmt_v(total),
         "vol_scale": 1000,  # bars[].vol / cvd_line 단위: 천 단위 → 실제 수량 환산 배율
         "vol_unit": vol_unit, "vol_unit_label": unit_label,
