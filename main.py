@@ -920,6 +920,9 @@ YAHOO_FUTURES = OrderedDict([
     ("brent", "BZ=F"),
 ])
 
+# 선물 월물별 Yahoo 심볼 접미사(거래소). 예: es 3월물 -> ESH27.CME
+YAHOO_FUT_EXCHANGE = {"es": "CME", "wti": "NYM", "brent": "NYM"}
+
 YIELD_SYMBOLS = ("$IRX", "$TNX", "$TYX")
 FUT_MONTH_CODES = "FGHJKMNQUVXZ"
 
@@ -1128,6 +1131,36 @@ def _yahoo_prev_ref(ysym):
     return cached(f"yahoo-prev:{ysym}", 300, load)
 
 
+def _yahoo_contract_ref(ysym):
+    """Yahoo 월물 심볼(예: ESH27.CME)의 (현재가, 전일 정산가).
+    Schwab 가격과 같은 월물인지 가격 근접도로 판정할 때 쓴다."""
+
+    def load():
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}?interval=1m&range=1d"
+            res = requests.get(url, headers=HEADERS, timeout=3.5)
+            if res.status_code == 200:
+                meta = ((res.json().get("chart", {}).get("result") or [{}])[0] or {}).get("meta") or {}
+                price = num(meta.get("regularMarketPrice"))
+                prev = num(meta.get("chartPreviousClose") or meta.get("previousClose"))
+                if price is not None and prev is not None:
+                    return (price, prev)
+        except Exception:
+            pass
+        return None
+
+    return cached(f"yahoo-contract:{ysym}", 300, load)
+
+
+def _yahoo_fut_candidates(key, now):
+    """대시보드 선물 키의 Yahoo 월물 심볼 후보. 예: es -> ['ESZ26.CME', 'ESH27.CME', ...]"""
+    root = SCHWAB_QUOTES.get(key)
+    exch = YAHOO_FUT_EXCHANGE.get(key)
+    if not root or not exch:
+        return []
+    return [f"{c[1:]}.{exch}" for c in _futures_candidates(root, now)]
+
+
 def get_all_quotes(token):
     def load():
         result = {}
@@ -1148,17 +1181,37 @@ def get_all_quotes(token):
 
         # 선물 3종: 가격은 Schwab 유지, 등락 기준가만 Yahoo 정산가로 교체
         # (Schwab closePrice가 틀려서 야간에 등락 부호가 뒤집히는 문제)
+        # 롤오버 주간엔 Schwab 근월물과 Yahoo 근월물(ES=F 등)이 어긋날 수 있어
+        # (예: Schwab 3월물 가격 vs Yahoo 12월물 정산가 -> 등락이 베이시스만큼 부풀려짐)
+        # 월물별 후보 중 Schwab 가격과 가장 가까운 월물의 정산가를 기준가로 쓴다.
         fut_keys = [k for k in YAHOO_FUTURES if result.get(k)]
         if fut_keys:
-            with ThreadPoolExecutor(max_workers=3) as ex:
-                refs = {k: ex.submit(_yahoo_prev_ref, YAHOO_FUTURES[k]) for k in fut_keys}
-            for k, f in refs.items():
-                try:
-                    prev = f.result()
-                except Exception:
-                    prev = None
-                if prev:
-                    result[k] = make_quote(result[k]["price"], prev, None, result[k]["source"]) or result[k]
+            now = datetime.now(ET)
+            cand_queries = [(k, y) for k in fut_keys for y in _yahoo_fut_candidates(k, now)]
+            refs = {}
+            if cand_queries:
+                with ThreadPoolExecutor(max_workers=min(9, len(cand_queries))) as ex:
+                    futs = {(k, y): ex.submit(_yahoo_contract_ref, y) for k, y in cand_queries}
+                for (k, _y), f in futs.items():
+                    try:
+                        refs.setdefault(k, []).append(f.result())
+                    except Exception:
+                        pass
+            for k in fut_keys:
+                price = result[k]["price"]
+                best_prev, best_dist = None, None
+                for ref in refs.get(k, []):
+                    if not ref:
+                        continue
+                    y_price, y_prev = ref
+                    dist = abs(y_price - price)
+                    if best_dist is None or dist < best_dist:
+                        best_dist, best_prev = dist, y_prev
+                if best_prev is None:
+                    # 월물 후보 전부 실패 시 기존 근월물 기준가로 폴백
+                    best_prev = _yahoo_prev_ref(YAHOO_FUTURES[k])
+                if best_prev:
+                    result[k] = make_quote(price, best_prev, None, result[k]["source"]) or result[k]
 
         return result if any(result.values()) else None
 
