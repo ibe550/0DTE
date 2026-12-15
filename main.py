@@ -195,19 +195,24 @@ REFRESH_TOKEN_TTL = 8 * 24 * 3600
 
 
 # ─────────────────────────────────────────────────────────────
-# 적응형 노이즈 구간 (2026-11-24) — 봇과 동일 로직, 대시보드 자체 계산
-#  - 매일 방향이 처음 잡힌 시각(세그먼트 확립 + ES CVD 동의 + 세그먼트 30분 유지)을 KV에 기록
-#    (2026-12-10 변경: 15분 → 30분. 15분은 너무 일러서 10:00 뒤집힘이 09:45 잡힘으로 기록됨)
-#  - 최근 10일 중앙값이 다음 날 노이즈 구간 종료 시각 (09:45~10:30, 기록 없으면 10:30)
-#  - KV 쓰기는 하루 1회(첫 기록 시), 중앙값은 10개 이하 숫자라 폴링 부하 없음
+# 적응형 노이즈 구간 (2026-11-24, 2026-12-14 적응형 v2) — 대시보드 자체 계산, 표시 전용
+#  - 매일 방향이 처음 잡힌 시각(세그먼트 확립 + ES CVD 동의 + 세그먼트 유지)을 KV에 기록
+#  - 유지 시간은 강도에 따라 가변: 기본 30분에서 세그먼트 EM 50% 이상 -10,
+#    CVD 강하게 동의 -5, 방향 점수 동의 -5 (최소 10분). 강한 아침은 빨리, 약한 아침은 오래 확인.
+#  - 체제 적응: 최근 5일 중 아침 반전일이 2일 이상이면 기본 +10분, 3일 이상이면 +15분.
+#    반전일 = 확정 방향과 반대 세그먼트가 11:30 전에 확립된 날. 기록이 쌓이면 자동 반영.
+#  - 최근 5일 중앙값이 노이즈 구간 종료 시각 (09:45~10:30, 기록 없으면 10:30)
+#  - 옛 15분 기준 기록(2026-12-11 이전)은 제외 — 09:45에 고정되는 문제 방지
+#  - KV 쓰기는 하루 1~2회(첫 기록 + 반전 표시 시). 봇은 같은 설계를 기록 전용으로 검증 중.
 # ─────────────────────────────────────────────────────────────
 KV_KEY_NOISE_SETTLE = "noise_settle_times"
 NOISE_EARLY_MIN = 585   # 09:45
 NOISE_LATE_MIN = 630    # 10:30
-NOISE_WINDOW_DAYS = 10
-# 세그먼트 유지 시간 (분) — 방향이 잡혔다고 보려면 현재 세그먼트가 이 시간 이상
-# 유지돼야 한다. 기본 30분 (2026-12-10, 15분에서 변경), 환경변수로 변경 가능.
-# 참고: 봇 config의 settle_hold_min은 여전히 15분 — 대시보드만 30분으로 바꿈.
+NOISE_WINDOW_DAYS = 5   # 중앙값·체제 판단 창 (2026-12-14: 10일 → 5일)
+NOISE_RETAIN_DAYS = 10  # KV 보관 개수
+NOISE_RECORD_CUTOFF = "2026-12-11"  # 이 날짜 이전 기록 제외 (옛 15분 기준)
+NOISE_REVERSAL_CUTOFF_MIN = 690     # 11:30 — 이 시각 전 뒤집히면 아침 반전일
+# 세그먼트 유지 시간 기본값 (분) — 강도 차감·체제 가산의 기준. 환경변수로 변경 가능.
 try:
     NOISE_SETTLE_HOLD_MIN = int(os.environ.get("NOISE_SETTLE_HOLD_MIN", "30") or 30)
 except ValueError:
@@ -249,12 +254,42 @@ def _noise_settle_is_settled(reversal, cvd, now_et, hold_min=NOISE_SETTLE_HOLD_M
     return (seg_dir == "up" and tone == "bull") or (seg_dir == "down" and tone == "bear")
 
 
+def _noise_regime_bonus(entries, today_str):
+    """최근 반전일 수에 따른 기본 유지 시간 가산(분). 반전 체제에선 더 오래 확인한다.
+    최근 5일 중 반전 2일 이상 +10, 3일 이상 +15. 기록이 없으면 0 (자동으로 쌓임)."""
+    prior = [e for e in (entries or []) if e.get("date") != today_str][-NOISE_WINDOW_DAYS:]
+    rev = sum(1 for e in prior if e.get("reversed"))
+    if rev >= 3:
+        return 15
+    if rev >= 2:
+        return 10
+    return 0
+
+
+def _noise_adaptive_hold(reversal, cvd, em_pt, dir_score, base_hold):
+    """강도에 따라 필요 유지 시간을 차감한다. 강한 아침은 빨리 확정, 약한 아침은 오래 확인.
+    세그먼트가 EM 50% 이상 움직이면 -10, CVD 최근 60분이 강하게 동의하면 -5,
+    방향 점수가 동의하면 -5. 최소 10분."""
+    hold = base_hold
+    seg_dir = (reversal or {}).get("seg_dir")
+    seg_change = (reversal or {}).get("seg_change")
+    if seg_change is not None and em_pt and abs(seg_change) >= 0.5 * em_pt:
+        hold -= 10
+    bp60 = (cvd or {}).get("buy_pct_60")
+    if bp60 is not None and seg_dir:
+        if (seg_dir == "up" and bp60 >= 58) or (seg_dir == "down" and bp60 <= 42):
+            hold -= 5
+    if dir_score is not None and seg_dir:
+        if (seg_dir == "up" and dir_score >= 1.5) or (seg_dir == "down" and dir_score <= -1.5):
+            hold -= 5
+    return max(10, hold)
+
+
 def _noise_median_minutes(entries, today_str):
-    """이전 날짜 settle 시각들의 중앙값(분). 없으면 630(10:30). 09:45~10:30으로 묶음."""
+    """최근 5일 settle 시각들의 중앙값(분). 없으면 630(10:30). 09:45~10:30으로 묶음."""
+    prior = [e for e in (entries or []) if e.get("date") != today_str][-NOISE_WINDOW_DAYS:]
     vals = sorted(
-        e["settle_min"]
-        for e in (entries or [])
-        if e.get("date") != today_str and isinstance(e.get("settle_min"), (int, float))
+        e["settle_min"] for e in prior if isinstance(e.get("settle_min"), (int, float))
     )
     if not vals:
         return NOISE_LATE_MIN
@@ -275,9 +310,10 @@ def _noise_parse_entries(raw):
         return []
     out = [
         e for e in parsed
-        if isinstance(e, dict) and e.get("date") and isinstance(e.get("settle_min"), (int, float))
+        if isinstance(e, dict) and e.get("date") and e["date"] >= NOISE_RECORD_CUTOFF
+        and isinstance(e.get("settle_min"), (int, float))
     ]
-    return sorted(out, key=lambda e: e["date"])[-NOISE_WINDOW_DAYS:]
+    return sorted(out, key=lambda e: e["date"])[-NOISE_RETAIN_DAYS:]
 
 
 def _noise_load_entries(today_str):
@@ -290,25 +326,51 @@ def _noise_load_entries(today_str):
     return entries
 
 
-def _noise_track_settle(reversal, cvd, now_et):
+def _noise_track_settle(reversal, cvd, now_et, em_pt=None, dir_score=None):
     """방향이 처음 잡힌 시각을 하루 1회 KV에 기록하고 적응형 종료 시각을 반환.
+    유지 시간은 강도·체제에 따라 가변. 아침 반전일도 같이 기록한다.
     반환: {"end_min": int, "days": int, "has_history": bool}"""
     today_str = now_et.strftime("%Y-%m-%d")
     entries = _noise_load_entries(today_str)
     today_min = now_et.hour * 60 + now_et.minute
-    if not any(e.get("date") == today_str for e in entries) and _noise_settle_is_settled(reversal, cvd, now_et):
-        # 당일 첫 기록 — KV를 새로 읽어 중복 기록 방지 (Vercel 멀티 인스턴스)
-        fresh = _noise_parse_entries(kv_get(KV_KEY_NOISE_SETTLE)) if KV_AVAILABLE else []
-        if not any(e.get("date") == today_str for e in fresh):
-            merged = [e for e in fresh if e.get("date") != today_str]
-            merged.append({"date": today_str, "settle_min": today_min})
-            merged = sorted(merged, key=lambda e: e["date"])[-NOISE_WINDOW_DAYS:]
-            if KV_AVAILABLE:
-                kv_set(KV_KEY_NOISE_SETTLE, json.dumps(merged))
-            _NOISE_SETTLE_CACHE["date"] = today_str
-            _NOISE_SETTLE_CACHE["entries"] = merged
-            entries = merged
-    prior = [e for e in entries if e.get("date") != today_str]
+    today_entry = next((e for e in entries if e.get("date") == today_str), None)
+
+    def persist(merged):
+        merged = sorted(merged, key=lambda e: e["date"])[-NOISE_RETAIN_DAYS:]
+        if KV_AVAILABLE:
+            kv_set(KV_KEY_NOISE_SETTLE, json.dumps(merged))
+        _NOISE_SETTLE_CACHE["date"] = today_str
+        _NOISE_SETTLE_CACHE["entries"] = merged
+        return merged
+
+    if today_entry is None:
+        base_hold = NOISE_SETTLE_HOLD_MIN + _noise_regime_bonus(entries, today_str)
+        hold = _noise_adaptive_hold(reversal, cvd, em_pt, dir_score, base_hold)
+        if _noise_settle_is_settled(reversal, cvd, now_et, hold_min=hold):
+            # 당일 첫 기록 — KV를 새로 읽어 중복 기록 방지 (Vercel 멀티 인스턴스)
+            fresh = _noise_parse_entries(kv_get(KV_KEY_NOISE_SETTLE)) if KV_AVAILABLE else entries
+            if not any(e.get("date") == today_str for e in fresh):
+                merged = [e for e in fresh if e.get("date") != today_str]
+                merged.append({
+                    "date": today_str, "settle_min": today_min,
+                    "dir": (reversal or {}).get("seg_dir"), "reversed": False,
+                })
+                entries = persist(merged)
+    elif not today_entry.get("reversed") and today_min <= NOISE_REVERSAL_CUTOFF_MIN:
+        # 아침 반전 감지 — 확정 방향과 반대 세그먼트가 확립되면 반전일로 표시
+        seg_dir = (reversal or {}).get("seg_dir")
+        settled_dir = today_entry.get("dir")
+        if (settled_dir and seg_dir and seg_dir != settled_dir
+                and (reversal or {}).get("state") in ("hold", "confirmed")):
+            fresh = _noise_parse_entries(kv_get(KV_KEY_NOISE_SETTLE)) if KV_AVAILABLE else entries
+            merged = [
+                {**e, "reversed": True}
+                if e.get("date") == today_str and not e.get("reversed") else e
+                for e in fresh
+            ]
+            entries = persist(merged)
+
+    prior = [e for e in entries if e.get("date") != today_str][-NOISE_WINDOW_DAYS:]
     return {
         "end_min": _noise_median_minutes(entries, today_str),
         "days": len(prior),
@@ -4806,9 +4868,13 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         # 전환 무효 텔레그램 — 확정가가 이탈된 순간 (발송 가드는 함수 내부)
         background_tasks.add_task(send_telegram_invalidation_alert, reversal["new_invalidation"], spx_p)
 
-    # 적응형 노이즈 구간 종료 시각 (2026-11-24) — 방향이 잡힌 시각을 KV에 기록하고
-    # 최근 10일 중앙값으로 종료 시각을 정한다. 방향 카드에 표시 (봇과 동일 로직).
-    direction["noise_zone"] = _noise_track_settle(reversal, cvd, now_et)
+    # 적응형 노이즈 구간 종료 시각 (2026-11-24, v2 2026-12-14) — 방향이 잡힌 시각을
+    # KV에 기록하고 최근 5일 중앙값으로 종료 시각을 정한다. 방향 카드에 표시 (표시 전용).
+    direction["noise_zone"] = _noise_track_settle(
+        reversal, cvd, now_et,
+        em_pt=(gex.get("em_pt") if isinstance(gex, dict) else None),
+        dir_score=direction.get("score"),
+    )
 
     vix_target = quotes.get("vix1d") or quotes.get("vix")
     shock_alert = detect_market_shock(spx_p, spy_5m_bars, ratio, gex, cvd, vix_target, now_et)
