@@ -4258,11 +4258,22 @@ def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data):
     weights = {"5m": 0.35, "1m": 0.25, "15m": 0.25, "1h": 0.15}
     score = sum(weights[k] * avail[k]["score"] for k in avail) / sum(weights[k] for k in avail)
 
+    # VWAP·CVD 보정은 대칭 ±1.25 (2026-12-17: +1.0/-1.5 비대칭이 하락 쪽으로
+    # 기울어 있어 봇과 동일하게 대칭으로 맞춤)
     vwap_diff = (spx_p - vwap_calc["val"]) if (spx_p and vwap_calc and vwap_calc.get("val")) else None
     if vwap_diff is not None:
-        score += 1.0 if vwap_diff > 1.0 else (-1.5 if vwap_diff < -1.0 else 0)
+        score += 1.25 if vwap_diff > 1.0 else (-1.25 if vwap_diff < -1.0 else 0)
+    # CVD 톤은 최근 60분 기준 (2026-12-17: 세션 누적 매수%는 48~52%에 머물러
+    # 톤이 거의 안 바뀌므로 보정이 사실상 죽어 있었음. 봇 진입 게이트와 같은 기준,
+    # 기준선 53/47 동일. 60분 값이 없으면 세션 톤으로 폴백)
+    cvd_tone = None
     if cvd_data:
-        score += 1.0 if cvd_data.get("tone") == "bull" else (-1.5 if cvd_data.get("tone") == "bear" else 0)
+        _bp60 = cvd_data.get("buy_pct_60")
+        if _bp60 is not None:
+            cvd_tone = "bull" if _bp60 >= 53 else ("bear" if _bp60 <= 47 else "flat")
+        else:
+            cvd_tone = cvd_data.get("tone")
+        score += 1.25 if cvd_tone == "bull" else (-1.25 if cvd_tone == "bear" else 0)
         div = cvd_data.get("divergence") or {}
         if div.get("type") == "bearish":
             score -= 1.0
@@ -4296,11 +4307,17 @@ def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data):
             }
         )
     if cvd_data:
+        _bp60 = cvd_data.get("buy_pct_60")
+        if _bp60 is not None:
+            _st = "Buying Pressure" if cvd_tone == "bull" else ("Selling Pressure" if cvd_tone == "bear" else "Balanced")
+            _txt = f"{_st} · 최근 60분 (Buy {_bp60}% / Sell {cvd_data.get('sell_pct_60')}%)"
+        else:
+            _txt = f"{cvd_data['status']} (Buy {cvd_data['buy_pct']}% / Sell {cvd_data['sell_pct']}%)"
         evidence.append(
             {
                 "title": "CVD 볼륨 압력",
-                "signal": cvd_data["tone"],
-                "text": f"{cvd_data['status']} (Buy {cvd_data['buy_pct']}% / Sell {cvd_data['sell_pct']}%)",
+                "signal": cvd_tone or cvd_data["tone"],
+                "text": _txt,
             }
         )
         div = cvd_data.get("divergence") or {}
