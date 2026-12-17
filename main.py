@@ -804,6 +804,72 @@ def send_telegram_warn_alert(warn, spx_price):
     return {"status": "sent", "results": results}
 
 
+_LAST_REV_EARLY_TG = {}  # {early_key: ts} — 인스턴스 내 중복 발송 방지
+
+
+def send_telegram_rev_early_alert(early, spx_price):
+    """방향 조기 경보(미확정) 텔레그램. 5분봉 방어선·VWAP 돌파 기준, 세그먼트당 1회.
+    확정/경보보다 먼저 오는 heads-up이라 가짜 전환일 수 있음을 명시한다."""
+    if _is_market_holiday():
+        return {"status": "skipped", "reason": "휴장일"}
+    if not early or not early.get("seg_from"):
+        return {"status": "skipped", "reason": "조기 경보 정보 없음"}
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_ids_raw = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_ids_raw:
+        return {"status": "error", "reason": "환경변수 누락"}
+
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    gkey = f"{today}:{early.get('seg_from')}:{early.get('seg_dir')}"
+    kv_key = f"rev-early-tg:{gkey}"
+    if gkey in _LAST_REV_EARLY_TG:
+        return {"status": "skipped", "reason": "이미 발송됨 (메모리)"}
+    if KV_AVAILABLE and kv_get(kv_key):
+        _LAST_REV_EARLY_TG[gkey] = time.time()
+        return {"status": "skipped", "reason": "이미 발송됨 (KV)"}
+    _LAST_REV_EARLY_TG[gkey] = time.time()
+    if KV_AVAILABLE:
+        try:
+            kv_set(kv_key, "1", ex_seconds=36 * 3600)
+        except Exception:
+            pass
+
+    cur_dir = "상승" if early.get("seg_dir") == "up" else "하락"
+    new_dir = "하락" if early.get("seg_dir") == "up" else "상승"
+    arrow = "📉" if early.get("seg_dir") == "up" else "📈"
+    price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
+    msg = (
+        f"⚡ [방향 조기 경보 · 미확정]\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"{arrow} {cur_dir} 추세 → {new_dir} 전환 조짐 (5분봉 방어선·VWAP 돌파)\n"
+        f"📍 SPX 현재가: {price_str}\n"
+        f"⏱ {early.get('at')} ET 5분봉 기준\n\n"
+        f"아직 확정 아님 — 가짜 전환일 수 있습니다. 확정은 별도 알림으로 옵니다.\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"SPX 0DTE DEFENDER Realtime Alert"
+    )
+    chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
+    results = []
+    for cid in chat_ids:
+        ok, err = False, None
+        for _ in range(2):
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": cid, "text": msg},
+                    timeout=4,
+                )
+                if r.status_code == 200:
+                    ok = True
+                    break
+                err = f"HTTP {r.status_code}"
+            except Exception as e:
+                err = str(e)[:120]
+            time.sleep(1)
+        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    return {"status": "sent", "results": results}
+
+
 _LAST_INV_TG = {}  # {inv_key: ts} — 인스턴스 내 중복 발송 방지
 
 
@@ -3845,7 +3911,7 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
            "seg_change": None, "defense": None,
            "signals": {"vwap": None, "orr": None, "cvd": None},
            "sig_count": 0, "sig_total": 0, "new_dir": None, "confirmed_at": None,
-           "flips": [], "next_event": None, "new_flip": None, "new_warn": None, "new_invalidation": None, "note": ""}
+           "flips": [], "next_event": None, "new_flip": None, "new_warn": None, "new_early": None, "new_invalidation": None, "note": ""}
     if not spy_5m_bars or not ratio or now_et is None:
         return out
     sess, is_prior, sess_date = get_rth_session(spy_5m_bars, now_et)
@@ -4128,6 +4194,41 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
                 "sig_count": out["sig_count"], "sig_total": out["sig_total"],
                 "at": _hm(bars10[-1]["m"] + 10) if bars10 else "",
             }
+    # 조기 경보 텔레그램 트리거 (2026-12-16, James 요청) — 경보/확정보다 먼저 오는
+    # 5분봉 기준 미확정 신호. 확립 세그먼트에서 마지막 완료 5분봉 종가가 방어선을
+    # 넘고, VWAP 신호가 유효하면 VWAP 반대편에서 마감하면 세그먼트당 1회.
+    # 확정 조건은 그대로라 확실성은 안 약해지고, 빠른 heads-up만 추가된다.
+    if out["state"] in ("hold", "watch") and seg["dir"] and seg["defense"] is not None \
+            and abs(seg["ext"] - seg["start_px"]) >= 10 and last_i - seg["start_i"] >= 3:
+        ds = 1 if seg["dir"] > 0 else -1
+        _cv = _ctp = 0.0
+        _last5 = None
+        for b in sorted(S, key=lambda x: x["t"]):
+            if b["v"] > 0:
+                _cv += b["v"]
+                _ctp += (b["h"] + b["l"] + b["c"]) / 3.0 * b["v"]
+            if b["t"] + 300 <= now_ts:
+                _last5 = (b, (_ctp / _cv) if _cv > 0 else None)
+        if _last5:
+            _b5, _vw5 = _last5
+            _def_break = (_b5["c"] - seg["defense"]) * ds < 0
+            _vwap_opp = (not seg["vwap_ok"]) or bool(_vw5 and (_b5["c"] - _vw5) * ds < 0)
+            if _def_break and _vwap_opp:
+                ekey = f"rev-early:{sess_date}:{seg['from_min']}:{'up' if seg['dir'] > 0 else 'down'}"
+                seen = False
+                try:
+                    seen = bool(kv_get(ekey))
+                except Exception:
+                    seen = False
+                if not seen:
+                    try:
+                        kv_set(ekey, "1", ex_seconds=36 * 3600)
+                    except Exception:
+                        pass
+                    out["new_early"] = {
+                        "seg_from": out["seg_from"], "seg_dir": out["seg_dir"],
+                        "at": _hm(_b5["m"] + 5),
+                    }
     # 무효 래치 + 텔레그램 트리거 — 무효화가 처음 감지되면 래치를 남기고(웹 표시용),
     # 텔레그램은 확정 60분 내일 때만 전환당 1회 발송한다
     if invalidated and last_flip:
@@ -4310,6 +4411,8 @@ def check_shock(request: Request):
                 rev_tg["confirmed"] = send_telegram_reversal_alert(reversal_c["new_flip"], spx_p)
             if reversal_c.get("new_warn"):
                 rev_tg["warn"] = send_telegram_warn_alert(reversal_c["new_warn"], spx_p)
+            if reversal_c.get("new_early"):
+                rev_tg["early"] = send_telegram_rev_early_alert(reversal_c["new_early"], spx_p)
             if reversal_c.get("new_invalidation"):
                 rev_tg["invalidation"] = send_telegram_invalidation_alert(reversal_c["new_invalidation"], spx_p)
         except Exception as e:
@@ -4864,6 +4967,9 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
     if reversal.get("new_warn"):
         # 전환 경보 텔레그램 — 확정보다 한 봉 먼저 (발송 가드는 함수 내부)
         background_tasks.add_task(send_telegram_warn_alert, reversal["new_warn"], spx_p)
+    if reversal.get("new_early"):
+        # 방향 조기 경보 텔레그램 — 5분봉 기준 미확정 heads-up (발송 가드는 함수 내부)
+        background_tasks.add_task(send_telegram_rev_early_alert, reversal["new_early"], spx_p)
     if reversal.get("new_invalidation"):
         # 전환 무효 텔레그램 — 확정가가 이탈된 순간 (발송 가드는 함수 내부)
         background_tasks.add_task(send_telegram_invalidation_alert, reversal["new_invalidation"], spx_p)
