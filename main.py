@@ -9,7 +9,7 @@ import secrets as secrets_lib
 import time
 import threading
 
-# DEPLOY_MARKER: 2026-10-18 auth-v2 (배포 확인용)
+# DEPLOY_MARKER: dashboard-v1 2026-12-18 (텔레그램 알림 표 스타일)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -441,6 +441,53 @@ def _wall_latch_suppress(wall, spx_price):
     return True
 
 
+
+# ── 텔레그램 알림 표 스타일 (2026-12-18, 봇 알림과 동일 형식) ──
+# 제목 한 줄 + 고정폭 표(<pre>). HTML 발송 실패 시 평문으로 폴백해
+# 서식 문제로 알림이 유실되지 않게 한다.
+def _tg_width(s):
+    """표시 폭: 한글 등 전각 2, 나머지 1."""
+    return sum(2 if ord(ch) > 0x1100 else 1 for ch in str(s))
+
+
+def _tg_table(rows):
+    """[(라벨, 값), ...] → 라벨 열이 정렬된 고정폭 표. 빈 라벨은 이어지는 줄."""
+    w = max((_tg_width(l) for l, _ in rows), default=0)
+    lines = []
+    for label, val in rows:
+        pad = " " * (w - _tg_width(label) + 2)
+        lines.append(f"{label}{pad}{val}")
+    return "<pre>" + html_lib.escape("\n".join(lines)) + "</pre>"
+
+
+def _tg_msg(title, rows):
+    return html_lib.escape(title) + "\n" + _tg_table(rows)
+
+
+def _tg_send(token, chat_ids, msg, timeout=4):
+    """HTML 발송, 실패 시 평문 재시도. 반환: [{chat_id, ok, error?}]"""
+    plain = html_lib.unescape(re_lib.sub(r"</?pre>", "", msg))
+    results = []
+    for cid in chat_ids:
+        ok, err = False, None
+        for payload in ({"chat_id": cid, "text": msg, "parse_mode": "HTML"},
+                        {"chat_id": cid, "text": plain}):
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json=payload, timeout=timeout,
+                )
+                if r.status_code == 200:
+                    ok = True
+                    break
+                err = f"HTTP {r.status_code}"
+            except Exception as e:
+                err = str(e)[:120]
+            time.sleep(1)
+        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    return results
+
+
 def send_telegram_shock_alert(shock_alert, spx_price, force_test=False):
     if not force_test and _is_market_holiday():
         return {"status": "skipped", "reason": "휴장일"}
@@ -470,41 +517,18 @@ def send_telegram_shock_alert(shock_alert, spx_price, force_test=False):
         if KV_AVAILABLE and kv_get(wall_key) and _wall_latch_suppress(wall, spx_price):
             return {"status": "skipped", "reason": f"wall 래치 침묵 중 ({w_side} {w_level:.0f})"}
 
-    title = shock_alert.get("title", "⚡ [변동성 쇼크]")
+    title = shock_alert.get("title", "⚡ [변동성 쇼크]").replace("[", "").replace("]", "")
     time_info = shock_alert.get("elapsed_text") or shock_alert.get("timestamp") or ""
-    details_str = "\n".join(f"• {d}" for d in shock_alert.get("details", []))
-    price_str = f"{spx_price:.2f}" if spx_price else "N/A"
-
-    msg = (
-        f"{title}\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"📍 SPX 현재가: {price_str}\n"
-        f"⏱ 발생 시각: {time_info}\n\n"
-        f"🔍 상세 감지 내역:\n"
-        f"{details_str}\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"SPX 0DTE DEFENDER Realtime Alert"
-    )
+    price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
+    rows = [("SPX", price_str)]
+    if time_info:
+        rows.append(("시각", time_info))
+    for i, d in enumerate(shock_alert.get("details", [])):
+        rows.append(("감지" if i == 0 else "", d))
+    msg = _tg_msg(title, rows)
 
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
-    results = []
-    for cid in chat_ids:
-        ok, err = False, None
-        for _ in range(2):  # 1회 재시도 (일시적 네트워크 오류 대응)
-            try:
-                r = requests.post(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": cid, "text": msg},
-                    timeout=4,
-                )
-                if r.status_code == 200:
-                    ok = True
-                    break
-                err = f"HTTP {r.status_code}"
-            except Exception as e:
-                err = str(e)[:120]
-            time.sleep(1)
-        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    results = _tg_send(token, chat_ids, msg)
 
     # 테스트 발송은 쿨다운을 건드리지 않음 (실제 알람 억제 방지)
     if not force_test:
@@ -548,41 +572,18 @@ def send_telegram_reversal_alert(flip, spx_price):
 
     frm = "상승" if flip.get("from") == "up" else "하락"
     to = "상승" if flip.get("to") == "up" else "하락"
-    arrow = "📈" if flip.get("to") == "up" else "📉"
     price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
-    msg = (
-        f"🔄 [추세 전환 확정]\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{arrow} {frm} 추세 → {to} 전환\n"
-        f"📍 SPX 현재가: {price_str}\n"
-        f"⏱ 확정 시각: {flip.get('at')} ET\n\n"
-        f"🔍 충족 신호:\n"
-        f"• VWAP 반대 마감 (10분봉 2연속)\n"
-        f"• 구조 방어선 종가 돌파\n"
-        f"• CVD 흐름 반전\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"SPX 0DTE DEFENDER Realtime Alert"
+    msg = _tg_msg(
+        f"🔄 추세 전환 확정 · {flip.get('at')} ET",
+        [("방향", f"{frm} → {to}"),
+         ("SPX", price_str),
+         ("신호", "VWAP 반대 마감 (10분봉 2연속)"),
+         ("", "구조 방어선 종가 돌파"),
+         ("", "CVD 흐름 반전")],
     )
 
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
-    results = []
-    for cid in chat_ids:
-        ok, err = False, None
-        for _ in range(2):
-            try:
-                r = requests.post(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": cid, "text": msg},
-                    timeout=4,
-                )
-                if r.status_code == 200:
-                    ok = True
-                    break
-                err = f"HTTP {r.status_code}"
-            except Exception as e:
-                err = str(e)[:120]
-            time.sleep(1)
-        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    results = _tg_send(token, chat_ids, msg)
     return {"status": "sent", "results": results}
 
 
@@ -626,40 +627,18 @@ def send_telegram_early_alert(sig, spx_price):
             pass
 
     dir_txt = "반등" if direction == "up" else "하락"
-    arrow = "📈" if direction == "up" else "📉"
     price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
     now_str = datetime.now(ET).strftime("%H:%M")
-    msg = (
-        f"⚡ [조기 경보 — {dir_txt} 신호]\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{arrow} {sig.get('note')}\n"
-        f"📍 SPX 현재가: {price_str}\n"
-        f"⏱ 신호 시각: {now_str} ET\n"
-        f"📊 RSI {sig['rsi']:.1f} · 이동평균 {sig['ma']:.1f}\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"확정 전환은 아직 아님 — {dir_txt} 시작만 알림\n"
-        f"SPX 0DTE DEFENDER Realtime Alert"
+    msg = _tg_msg(
+        f"⚡ 조기 경보 · {dir_txt} 신호 · {now_str} ET",
+        [("신호", sig.get("note") or "-"),
+         ("RSI", f"{sig['rsi']:.1f} · MA {sig['ma']:.1f}"),
+         ("SPX", price_str),
+         ("상태", "미확정 — 시작만 알림")],
     )
 
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
-    results = []
-    for cid in chat_ids:
-        ok, err = False, None
-        for _ in range(2):
-            try:
-                r = requests.post(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": cid, "text": msg},
-                    timeout=4,
-                )
-                if r.status_code == 200:
-                    ok = True
-                    break
-                err = f"HTTP {r.status_code}"
-            except Exception as e:
-                err = str(e)[:120]
-            time.sleep(1)
-        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    results = _tg_send(token, chat_ids, msg)
     return {"status": "sent", "results": results}
 
 
@@ -702,40 +681,18 @@ def send_telegram_50_alert(sig, spx_price):
             pass
 
     dir_txt = "상승" if direction == "up" else "하락"
-    arrow = "📈" if direction == "up" else "📉"
     price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
     now_str = datetime.now(ET).strftime("%H:%M")
-    msg = (
-        f"🎯 [모멘텀 전환 — {dir_txt}]\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{arrow} {sig.get('note')}\n"
-        f"📍 SPX 현재가: {price_str}\n"
-        f"⏱ 신호 시각: {now_str} ET\n"
-        f"📊 RSI {sig['rsi']:.1f} · 이동평균 {sig['ma']:.1f}\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"RSI 50선 돌파/이탈 — 모멘텀 전환 확인\n"
-        f"SPX 0DTE DEFENDER Realtime Alert"
+    msg = _tg_msg(
+        f"🎯 모멘텀 전환 · {dir_txt} · {now_str} ET",
+        [("신호", sig.get("note") or "-"),
+         ("RSI", f"{sig['rsi']:.1f} · MA {sig['ma']:.1f}"),
+         ("SPX", price_str),
+         ("상태", "RSI 50선 돌파/이탈 — 모멘텀 전환 확인")],
     )
 
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
-    results = []
-    for cid in chat_ids:
-        ok, err = False, None
-        for _ in range(2):
-            try:
-                r = requests.post(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": cid, "text": msg},
-                    timeout=4,
-                )
-                if r.status_code == 200:
-                    ok = True
-                    break
-                err = f"HTTP {r.status_code}"
-            except Exception as e:
-                err = str(e)[:120]
-            time.sleep(1)
-        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    results = _tg_send(token, chat_ids, msg)
     return {"status": "sent", "results": results}
 
 
@@ -770,37 +727,16 @@ def send_telegram_warn_alert(warn, spx_price):
 
     cur_dir = "상승" if warn.get("seg_dir") == "up" else "하락"
     new_dir = "하락" if warn.get("seg_dir") == "up" else "상승"
-    arrow = "📉" if warn.get("seg_dir") == "up" else "📈"
     price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
-    msg = (
-        f"⚠️ [추세 전환 경보]\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{arrow} {cur_dir} 추세 → {new_dir} 전환 신호 {warn.get('sig_count')}/{warn.get('sig_total')} 충족\n"
-        f"📍 SPX 현재가: {price_str}\n"
-        f"⏱ {warn.get('at')} ET 완성봉 기준\n\n"
-        f"아직 확정 아님 — 다음 봉에서 확정 또는 소멸합니다.\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"SPX 0DTE DEFENDER Realtime Alert"
+    msg = _tg_msg(
+        f"⚠️ 추세 전환 경보 · {warn.get('at')} ET",
+        [("방향", f"{cur_dir} → {new_dir}"),
+         ("신호", f"{warn.get('sig_count')}/{warn.get('sig_total')} 충족"),
+         ("SPX", price_str),
+         ("상태", "미확정 — 다음 봉에서 확정 또는 소멸")],
     )
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
-    results = []
-    for cid in chat_ids:
-        ok, err = False, None
-        for _ in range(2):
-            try:
-                r = requests.post(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": cid, "text": msg},
-                    timeout=4,
-                )
-                if r.status_code == 200:
-                    ok = True
-                    break
-                err = f"HTTP {r.status_code}"
-            except Exception as e:
-                err = str(e)[:120]
-            time.sleep(1)
-        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    results = _tg_send(token, chat_ids, msg)
     return {"status": "sent", "results": results}
 
 
@@ -836,37 +772,16 @@ def send_telegram_rev_early_alert(early, spx_price):
 
     cur_dir = "상승" if early.get("seg_dir") == "up" else "하락"
     new_dir = "하락" if early.get("seg_dir") == "up" else "상승"
-    arrow = "📉" if early.get("seg_dir") == "up" else "📈"
     price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
-    msg = (
-        f"⚡ [방향 조기 경보 · 미확정]\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{arrow} {cur_dir} 추세 → {new_dir} 전환 조짐 (5분봉 방어선·VWAP 돌파)\n"
-        f"📍 SPX 현재가: {price_str}\n"
-        f"⏱ {early.get('at')} ET 5분봉 기준\n\n"
-        f"아직 확정 아님 — 가짜 전환일 수 있습니다. 확정은 별도 알림으로 옵니다.\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"SPX 0DTE DEFENDER Realtime Alert"
+    msg = _tg_msg(
+        f"⚡ 방향 조기 경보 · 미확정 · {early.get('at')} ET",
+        [("방향", f"{cur_dir} → {new_dir} 조짐"),
+         ("근거", "5분봉 방어선·VWAP 돌파"),
+         ("SPX", price_str),
+         ("상태", "미확정 — 가짜 전환 가능, 확정은 별도 알림")],
     )
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
-    results = []
-    for cid in chat_ids:
-        ok, err = False, None
-        for _ in range(2):
-            try:
-                r = requests.post(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": cid, "text": msg},
-                    timeout=4,
-                )
-                if r.status_code == 200:
-                    ok = True
-                    break
-                err = f"HTTP {r.status_code}"
-            except Exception as e:
-                err = str(e)[:120]
-            time.sleep(1)
-        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    results = _tg_send(token, chat_ids, msg)
     return {"status": "sent", "results": results}
 
 
@@ -900,37 +815,17 @@ def send_telegram_invalidation_alert(inv, spx_price):
             pass
 
     to_dir = "상승" if inv.get("to") == "up" else "하락"
-    arrow = "📈" if inv.get("to") == "up" else "📉"
     price_str = f"{spx_price:,.2f}" if spx_price else "N/A"
     px_str = f"{inv['px']:,.1f}" if inv.get("px") else "-"
-    msg = (
-        f"❌ [추세 전환 무효]\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{arrow} {inv.get('at')} {to_dir} 전환 확정 → 무효 (확정가 이탈)\n"
-        f"📍 SPX 현재가: {price_str}\n"
-        f"🎯 확정가: {px_str} — 반대 방향 5pt 이상 이탈\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"SPX 0DTE DEFENDER Realtime Alert"
+    msg = _tg_msg(
+        f"❌ 추세 전환 무효 · {inv.get('at')} ET",
+        [("방향", f"{to_dir} 전환 → 무효"),
+         ("확정가", px_str),
+         ("SPX", price_str),
+         ("사유", "확정가 반대 방향 5pt 이상 이탈")],
     )
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
-    results = []
-    for cid in chat_ids:
-        ok, err = False, None
-        for _ in range(2):
-            try:
-                r = requests.post(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    json={"chat_id": cid, "text": msg},
-                    timeout=4,
-                )
-                if r.status_code == 200:
-                    ok = True
-                    break
-                err = f"HTTP {r.status_code}"
-            except Exception as e:
-                err = str(e)[:120]
-            time.sleep(1)
-        results.append({"chat_id": cid, "ok": ok, **({} if ok else {"error": err})})
+    results = _tg_send(token, chat_ids, msg)
     return {"status": "sent", "results": results}
 
 
@@ -2089,26 +1984,15 @@ def send_telegram_leader_alert(sym, name, pct, hl, spx_p):
         direction = "상방 재료" if pct > 0 else "하방 재료"
         src = f" ({hl['source']})" if hl.get("source") else ""
         price_str = f"{spx_p:,.2f}" if spx_p else "N/A"
-        msg = (f"{arrow} [대형주 뉴스 · {direction}]\n"
-               f"━━━━━━━━━━━━━━━\n"
-               f"{sym} ({name}) {pct:+.1f}%\n"
-               f"📰 {hl['title']}{src}\n"
-               f"📍 SPX 현재가: {price_str}\n"
-               f"━━━━━━━━━━━━━━━\n"
-               f"SPX 0DTE DEFENDER Realtime Alert")
-        results = []
-        for cid in [c.strip() for c in chat_ids_raw.split(",") if c.strip()]:
-            ok = False
-            for _ in range(2):
-                try:
-                    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                                      json={"chat_id": cid, "text": msg}, timeout=10)
-                    if r.status_code == 200:
-                        ok = True
-                        break
-                except Exception:
-                    pass
-            results.append(ok)
+        now_str = datetime.now(ET).strftime("%H:%M")
+        msg = _tg_msg(
+            f"{arrow} 대형주 뉴스 · {direction} · {now_str} ET",
+            [("종목", f"{sym} ({name}) {pct:+.1f}%"),
+             ("뉴스", f"{hl['title']}{src}"),
+             ("SPX", price_str)],
+        )
+        chat_ids = [c.strip() for c in chat_ids_raw.split(",") if c.strip()]
+        results = [r["ok"] for r in _tg_send(token, chat_ids, msg, timeout=10)]
         return {"status": "sent" if all(results) else "partial", "results": results}
     except Exception as e:
         return {"status": "error", "reason": str(e)[:200]}
