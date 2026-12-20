@@ -9,7 +9,7 @@ import secrets as secrets_lib
 import time
 import threading
 
-# DEPLOY_MARKER: dashboard-v1 2026-12-18 (텔레그램 알림 표 스타일)
+# DEPLOY_MARKER: dashboard-v2 2026-12-20 (1분봉 MA 50/150/200 돌파 알람 + 방향분석 표시)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -824,6 +824,122 @@ def send_telegram_invalidation_alert(inv, spx_price):
          ("SPX", price_str),
          ("사유", "확정가 반대 방향 5pt 이상 이탈")],
     )
+    chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
+    results = _tg_send(token, chat_ids, msg)
+    return {"status": "sent", "results": results}
+
+
+
+# ── 1분봉 MA 50/150/200 단계 (2026-12-20 James 요청) ──
+# 봇 v26과 같은 기준: SPY 1분 완성봉 종가, SMA 50/150/200.
+# 당일 04:00 ET부터의 봉으로 계산해 장 시작부터 200선이 존재한다.
+# 돌파 판정은 버퍼(0.03% ≈ SPX 2pt)를 넘은 확정 위치 변화만 인정해
+# 선 근처 흔들림으로 알람이 반복되지 않게 한다 (히스테리시스).
+MA_LINES = (50, 150, 200)
+MA_BUF = 0.0003
+_MA_STATE_MEM = {}  # {date: {line: side}} — KV 없을 때 폴백
+
+
+def compute_ma_stage(spy_1m_bars, now_et):
+    """SPY 1분 완성봉으로 SMA 50/150/200과 현재 위치/단계를 계산."""
+    if not spy_1m_bars:
+        return None
+    day_start = int(ET.localize(datetime(now_et.year, now_et.month, now_et.day, 4, 0, 0)).timestamp())
+    now_ts = now_et.timestamp()
+    bars = [c for c in spy_1m_bars if day_start <= c["t"] and c["t"] + 60 <= now_ts]
+    if len(bars) < MA_LINES[0]:
+        return None
+    closes = [c["c"] for c in bars]
+    last = closes[-1]
+    sma, side = {}, {}
+    for n in MA_LINES:
+        if len(closes) >= n:
+            v = sum(closes[-n:]) / n
+            sma[n] = v
+            side[n] = "above" if last > v * (1 + MA_BUF) else ("below" if last < v * (1 - MA_BUF) else "near")
+    if not sma:
+        return None
+    alignment = None
+    if len(sma) == 3:
+        alignment = ("정배열" if sma[50] > sma[150] > sma[200]
+                     else ("역배열" if sma[50] < sma[150] < sma[200] else "혼조"))
+    return {
+        "close": last, "sma": sma, "side": side,
+        "stage_up": sum(1 for s in side.values() if s == "above"),
+        "alignment": alignment, "bars": len(bars),
+        "bar_time": datetime.fromtimestamp(bars[-1]["t"], ET).strftime("%H:%M"),
+    }
+
+
+def check_ma_cross(spy_1m_bars, now_et):
+    """MA 단계 + 돌파 이벤트 감지. 반환 (ma_stage, events[(line, dir)]).
+    선별 마지막 확정 위치를 KV에 저장해 market-data/check-shock 간 중복
+    알람을 막고, 상태 갱신을 발송보다 먼저 기록한다 (선점).
+    그날 처음 보는 선은 조용히 초기화만 한다 (기존 위치를 알람하지 않음)."""
+    ma = compute_ma_stage(spy_1m_bars, now_et)
+    if not ma:
+        return None, []
+    today = now_et.strftime("%Y-%m-%d")
+    kv_key = f"ma-state:{today}"
+    state = {}
+    if KV_AVAILABLE:
+        try:
+            raw = kv_get(kv_key)
+            if raw:
+                state = {int(k): v for k, v in json.loads(raw).items()}
+        except Exception:
+            state = {}
+    if not state:
+        state = dict(_MA_STATE_MEM.get(today) or {})
+    events, changed = [], False
+    for n in MA_LINES:
+        s = ma["side"].get(n)
+        if s is None:
+            continue
+        prev = state.get(n)
+        if prev is None:
+            # 그날 처음 보는 선: 현재 위치만 기록 (기존 위치를 알람하지 않음)
+            state[n] = s
+            changed = True
+        elif s in ("above", "below") and prev != s:
+            # near→확정(선 근처에서 돌파) 또는 확정→반대 확정 모두 이벤트.
+            # 확정→near는 상태를 유지해 버퍼 안 흔들림으로 재알람하지 않는다.
+            events.append((n, "up" if s == "above" else "down"))
+            state[n] = s
+            changed = True
+    if changed:
+        _MA_STATE_MEM[today] = dict(state)
+        if KV_AVAILABLE:
+            try:
+                kv_set(kv_key, json.dumps(state), ex_seconds=36 * 3600)
+            except Exception:
+                pass
+    return ma, events
+
+
+def send_telegram_ma_alert(events, ma, spx_price, now_et, ratio=None):
+    """1분봉 MA 50/150/200 돌파/이탈 텔레그램 (2026-12-20 James 요청)."""
+    if _is_market_holiday() or not events or not ma:
+        return {"status": "skipped", "reason": "이벤트 없음/휴장일"}
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_ids_raw = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_ids_raw:
+        return {"status": "error", "reason": "환경변수 누락"}
+    dirs = {d for _, d in events}
+    if dirs == {"up"}:
+        title = f"📈 MA선 돌파 · {ma['bar_time']} ET"
+    elif dirs == {"down"}:
+        title = f"📉 MA선 이탈 · {ma['bar_time']} ET"
+    else:
+        title = f"⚡ MA선 돌파/이탈 · {ma['bar_time']} ET"
+    rows = []
+    for n, d in sorted(events):
+        lvl = ma["sma"].get(n)
+        lvl_txt = f"{lvl * ratio:,.0f}" if (lvl and ratio) else (f"{lvl:.2f}" if lvl else "-")
+        rows.append((f"{n}선", f"{'상향 돌파' if d == 'up' else '하향 이탈'} (선 {lvl_txt})"))
+    rows.append(("단계", f"{ma['stage_up']}단계" + (f" · {ma['alignment']}" if ma.get("alignment") else "")))
+    rows.append(("SPX", f"{spx_price:,.2f}" if spx_price else "N/A"))
+    msg = _tg_msg(title, rows)
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
     results = _tg_send(token, chat_ids, msg)
     return {"status": "sent", "results": results}
@@ -4134,7 +4250,7 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
     return out
 
 
-def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data):
+def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data, ma_stage=None):
     avail = {k: v for k, v in tf_results.items() if v}
     if not avail:
         return {"available": False, "source": "N/A", "reason": "실시간 봉 수집 불가"}
@@ -4222,6 +4338,31 @@ def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data):
                     "text": mom.get("text", ""),
                 }
             )
+
+    if ma_stage:
+        _above = [n for n in (50, 150, 200) if ma_stage["side"].get(n) == "above"]
+        _below = [n for n in (50, 150, 200) if ma_stage["side"].get(n) == "below"]
+        _near = [n for n in (50, 150, 200) if ma_stage["side"].get(n) == "near"]
+        _parts = []
+        if _above:
+            _parts.append("·".join(str(n) for n in _above) + "선 위")
+        if _below:
+            _parts.append("·".join(str(n) for n in _below) + "선 아래")
+        if _near:
+            _parts.append("·".join(str(n) for n in _near) + "선 근처")
+        _txt = (f"{ma_stage['stage_up']}단계"
+                + (f" {ma_stage['alignment']}" if ma_stage.get("alignment") else "")
+                + " — " + ", ".join(_parts))
+        _lvl200 = (ma_stage.get("sma_spx") or {}).get(200)
+        if _lvl200:
+            _txt += f" (200선 {_lvl200:,.0f})"
+        evidence.append(
+            {
+                "title": "MA 단계 (1분봉)",
+                "signal": "bull" if ma_stage["stage_up"] >= 2 else ("bear" if ma_stage["stage_up"] == 0 else "flat"),
+                "text": _txt,
+            }
+        )
 
     return {
         "available": True,
@@ -4339,14 +4480,24 @@ def check_shock(request: Request):
                 fifty_tg = send_telegram_50_alert(_sig50, spx_p)
         except Exception as e:
             fifty_tg = {"error": str(e)[:120]}
+        # 1분봉 MA 50/150/200 돌파/이탈 (2026-12-20 James 요청) — 브라우저 없이도
+        # 5분 크론으로 감지. 상태 KV를 market-data와 공유해 중복 발송 없음.
+        ma_tg = {}
+        try:
+            spy_1m_c = get_candles(token, "spy", "1m")
+            ma_stage_c, ma_events_c = check_ma_cross(spy_1m_c.get("candles") if spy_1m_c else None, now_et)
+            if ma_events_c:
+                ma_tg = send_telegram_ma_alert(ma_events_c, ma_stage_c, spx_p, now_et, ratio)
+        except Exception as e:
+            ma_tg = {"error": str(e)[:120]}
         if shock_alert and shock_alert.get("active"):
             tg = send_telegram_shock_alert(shock_alert, spx_p)
             return {"status": "checked", "alert": shock_alert.get("title"), "telegram": tg,
                     "leader": leader, "reversal": rev_tg, "early_warning": early_tg,
-                    "fifty": fifty_tg,
+                    "fifty": fifty_tg, "ma": ma_tg,
                     "now_et": now_et.strftime("%m/%d %H:%M ET")}
         return {"status": "checked", "alert": None, "leader": leader, "reversal": rev_tg,
-                "early_warning": early_tg, "fifty": fifty_tg,
+                "early_warning": early_tg, "fifty": fifty_tg, "ma": ma_tg,
                 "now_et": now_et.strftime("%m/%d %H:%M ET")}
     except Exception as e:
         return {"status": "error", "reason": str(e)[:200]}
@@ -4850,7 +5001,15 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         tf_sources[k] = d["source"] if d else None
 
     c1h = spy_all_c["1h"]["candles"] if (spy_all_c.get("1h") and spy_all_c["1h"].get("candles")) else []
-    direction = build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd)
+    # 1분봉 MA 50/150/200 단계 (2026-12-20 James 요청) — 방향분석 근거 표시 +
+    # 돌파/이탈 텔레그램. 상태는 장외에도 추적하되 알람은 정규장에서만 보낸다.
+    spy_1m_d = spy_all_c.get("1m")
+    ma_stage, ma_events = check_ma_cross(spy_1m_d.get("candles") if spy_1m_d else None, now_et)
+    if ma_stage and ratio:
+        ma_stage["sma_spx"] = {n: v * ratio for n, v in ma_stage["sma"].items()}
+    direction = build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd, ma_stage=ma_stage)
+    if ma_events and _rth_now:
+        background_tasks.add_task(send_telegram_ma_alert, ma_events, ma_stage, spx_p, now_et, ratio)
 
     # 추세 전환 감지 — CVD 신호는 UI 선택 TF와 무관하게 ES 10m 고정 (UI와 같은 캐시 키 공유)
     cvd_det = cvd
