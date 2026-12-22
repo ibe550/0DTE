@@ -9,7 +9,7 @@ import secrets as secrets_lib
 import time
 import threading
 
-# DEPLOY_MARKER: dashboard-v2 2026-12-20 (1분봉 MA 50/150/200 돌파 알람 + 방향분석 표시)
+# DEPLOY_MARKER: dashboard-v3 2026-12-22 (추세전환 확정 5분봉 + CVD 필수 해제)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -577,9 +577,8 @@ def send_telegram_reversal_alert(flip, spx_price):
         f"🔄 추세 전환 확정 · {flip.get('at')} ET",
         [("방향", f"{frm} → {to}"),
          ("SPX", price_str),
-         ("신호", "VWAP 반대 마감 (10분봉 2연속)"),
-         ("", "구조 방어선 종가 돌파"),
-         ("", "CVD 흐름 반전")],
+         ("신호", "VWAP 반대 마감 (5분봉 2연속)"),
+         ("", "구조 방어선 종가 돌파")],
     )
 
     chat_ids = [cid.strip() for cid in chat_ids_raw.split(",") if cid.strip()]
@@ -3898,12 +3897,17 @@ def analyze_tf(candles):
 
 
 def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et, econ_events, em_pt=None):
-    """장중 추세 전환 감지 (전 구간) — '직전 확립 추세'가 깨졌는지 3신호로 판정.
-    세그먼트 방식: 완료된 10분봉을 순서대로 걸으며 추세 구간을 확정하고, 전환이
+    """장중 추세 전환 감지 (전 구간) — '직전 확립 추세'가 깨졌는지 신호로 판정.
+    세그먼트 방식: 완료된 5분봉을 순서대로 걸으며 추세 구간을 확정하고, 전환이
     확정되면 그 지점부터 새 추세 구간으로 재무장한다 (하루 여러 번 감지 가능).
-    신호 (전부 마감 기준): ① VWAP 반대 마감 (10분봉 2연속) ② 구조 방어선 종가 돌파
+    신호 (전부 마감 기준): ① VWAP 반대 마감 (5분봉 2연속) ② 구조 방어선 종가 돌파
     (상승 추세: 최근 고점 형성 구간의 최저 저점 / 하락 추세: 그 반대)
     ③ CVD 반전 (최근 30분 흐름이 세그먼트 누적 수급의 50%↑ 반대 + 극값 대비 50% 되돌림).
+    확정 조건 (2026-12-22 James 요청, 확정 지연 해소): 가격 신호 ①②가 둘 다
+    충족되면 확정한다. ③ CVD는 가장 느린 신호라 필수 조건에서 뺐다 (경보
+    카운트와 표시에는 계속 쓴다). ①② 중 하나가 N/A면 남은 하나 + ③으로 확정.
+    10분봉→5분봉 전환으로 봉 마감 대기(최대 10분→5분)와 VWAP 2연속
+    (최대 20분→10분) 지연도 절반으로 줄였다.
     세그먼트 이동폭 <10pt면 횡보로 보고 신호를 내지 않는다. 확정 기록은 KV에 하루 래치.
     em_pt: 당일 예상 움직임 — 무효화 기준을 적응형으로 만든다 (2026-11-18).
     고정 5pt는 고변동성 날 노이즈에 불과하므로 max(5, EM×0.08)을 쓴다."""
@@ -3948,13 +3952,13 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
     if not S:
         return out
 
-    # 완료된 10분봉 + 봉별 누적 VWAP
+    # 완료된 5분봉 + 봉별 누적 VWAP (2026-12-22: 10분봉에서 전환해 확정 지연 절반)
     now_ts = now_et.timestamp()
     buckets = {}
     for b in S:
-        bk = (b["m"] // 10) * 10
+        bk = (b["m"] // 5) * 5
         buckets.setdefault(bk, []).append(b)
-    bars10 = []
+    bars5 = []
     cum_v = cum_tp = 0.0
     for bk in sorted(buckets):
         bs = buckets[bk]
@@ -3962,12 +3966,12 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
             if b["v"] > 0:
                 cum_v += b["v"]
                 cum_tp += (b["h"] + b["l"] + b["c"]) / 3.0 * b["v"]
-        end_ts = bs[0]["t"] - (bs[0]["m"] - bk) * 60 + 600
+        end_ts = bs[0]["t"] - (bs[0]["m"] - bk) * 60 + 300
         if end_ts <= now_ts:
-            bars10.append({"m": bk, "o": bs[0]["o"], "h": max(x["h"] for x in bs),
-                           "l": min(x["l"] for x in bs), "c": bs[-1]["c"],
-                           "vwap": (cum_tp / cum_v) if cum_v > 0 else None})
-    if not bars10:
+            bars5.append({"m": bk, "o": bs[0]["o"], "h": max(x["h"] for x in bs),
+                          "l": min(x["l"] for x in bs), "c": bs[-1]["c"],
+                          "vwap": (cum_tp / cum_v) if cum_v > 0 else None})
+    if not bars5:
         out["state"] = "forming"
         out["note"] = "추세 형성 중"
         return out
@@ -3977,9 +3981,13 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
         if b.get("cvd_line") is not None:
             cvd_map[_mins(b["t"])] = b["cvd_line"]
 
+    def _cvd_at(minute):
+        # CVD 봉은 10분 단위 — 5분봉 시각을 10분 버킷으로 내려 조회
+        return cvd_map.get((minute // 10) * 10)
+
     def _fresh_seg(i, d, px, cvd0):
         return {"dir": d, "start_i": i, "start_px": px, "start_cvd": cvd0,
-                "from_min": bars10[i]["m"], "ext": px, "ext_cvd": cvd0,
+                "from_min": bars5[i]["m"], "ext": px, "ext_cvd": cvd0,
                 "defense": None, "vwap_ok": None,
                 "hi": px, "lo": px, "min_l_since_hi": None, "max_h_since_lo": None,
                 "def_up": None, "def_dn": None}
@@ -3991,17 +3999,22 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
             return {"vwap": None, "orr": None, "cvd": None}
         ds = 1 if d > 0 else -1
         sig = {"vwap": None, "orr": None, "cvd": None}
+        # 버퍼: 선을 살짝 건드린 마감은 돌파로 안 친다 (횡보 휩소 확정 방지).
+        # EM 비례 가변 — 고변동성 날일수록 버퍼가 커진다.
+        _buf_def = max(2.0, em_pt * 0.04) if em_pt else 2.0
+        _buf_vw = max(1.0, em_pt * 0.02) if em_pt else 1.0
         # ① VWAP 반대 마감 (극값 봉에서 VWAP을 지킨 추세만 인정 — 반대편 추세는 N/A)
         if sg["vwap_ok"] and i >= 1:
-            vw1, vw0 = bars10[i]["vwap"], bars10[i - 1]["vwap"]
+            vw1, vw0 = bars5[i]["vwap"], bars5[i - 1]["vwap"]
             if vw1 and vw0:
-                sig["vwap"] = bool((bars10[i]["c"] - vw1) * ds < 0 and (bars10[i - 1]["c"] - vw0) * ds < 0)
-        # ② 구조 방어선 종가 돌파
+                sig["vwap"] = bool((bars5[i]["c"] - vw1) * ds < -_buf_vw
+                                   and (bars5[i - 1]["c"] - vw0) * ds < -_buf_vw)
+        # ② 구조 방어선 종가 돌파 (버퍼 이상 넘어서 마감)
         if sg["defense"] is not None:
-            sig["orr"] = bool((bars10[i]["c"] - sg["defense"]) * ds < 0)
+            sig["orr"] = bool((bars5[i]["c"] - sg["defense"]) * ds < -_buf_def)
         # ③ CVD 반전
-        cvd_i = cvd_map.get(bars10[i]["m"])
-        cvd_i3 = cvd_map.get(bars10[i - 3]["m"]) if i >= 3 else None
+        cvd_i = _cvd_at(bars5[i]["m"])
+        cvd_i3 = _cvd_at(bars5[i - 6]["m"]) if i >= 6 else None  # 30분 전 (5분봉 6개)
         if cvd_i is not None and cvd_i3 is not None and sg["start_cvd"] is not None and sg["ext_cvd"] is not None:
             gain = sg["ext_cvd"] - sg["start_cvd"]
             if abs(gain) >= 2.0:
@@ -4010,9 +4023,10 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
         return sig
 
     flips = []
-    seg = _fresh_seg(0, 0, bars10[0]["o"], cvd_map.get(bars10[0]["m"]))
-    for i, b in enumerate(bars10):
-        cvd_i = cvd_map.get(b["m"])
+    last_flip_end = None  # 확정 쿨다운 기준 (횡보에서 확정이 연발되는 것 방지)
+    seg = _fresh_seg(0, 0, bars5[0]["o"], _cvd_at(bars5[0]["m"]))
+    for i, b in enumerate(bars5):
+        cvd_i = _cvd_at(b["m"])
         # 극값·방어선 추적 (양방향 — 방향 확정 전에도 유지)
         if seg["min_l_since_hi"] is None or b["l"] < seg["min_l_since_hi"]:
             seg["min_l_since_hi"] = b["l"]
@@ -4042,18 +4056,18 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
                 seg["dir"] = 1 if up_move >= dn_move else -1
                 if seg["dir"] > 0:
                     seg["ext"], seg["defense"] = seg["hi"], seg["def_up"]
-                    seg["ext_cvd"] = cvd_map.get(bars10[seg["start_i"]]["m"])
+                    seg["ext_cvd"] = _cvd_at(bars5[seg["start_i"]]["m"])
                     for j in range(seg["start_i"], i + 1):
-                        if bars10[j]["h"] == seg["hi"]:
-                            seg["ext_cvd"] = cvd_map.get(bars10[j]["m"])
-                            seg["vwap_ok"] = bool(bars10[j]["vwap"] and bars10[j]["c"] > bars10[j]["vwap"])
+                        if bars5[j]["h"] == seg["hi"]:
+                            seg["ext_cvd"] = _cvd_at(bars5[j]["m"])
+                            seg["vwap_ok"] = bool(bars5[j]["vwap"] and bars5[j]["c"] > bars5[j]["vwap"])
                             break
                 else:
                     seg["ext"], seg["defense"] = seg["lo"], seg["def_dn"]
                     for j in range(seg["start_i"], i + 1):
-                        if bars10[j]["l"] == seg["lo"]:
-                            seg["ext_cvd"] = cvd_map.get(bars10[j]["m"])
-                            seg["vwap_ok"] = bool(bars10[j]["vwap"] and bars10[j]["c"] < bars10[j]["vwap"])
+                        if bars5[j]["l"] == seg["lo"]:
+                            seg["ext_cvd"] = _cvd_at(bars5[j]["m"])
+                            seg["vwap_ok"] = bool(bars5[j]["vwap"] and bars5[j]["c"] < bars5[j]["vwap"])
                             break
             continue
         # 세그먼트 실패 처리: 확립(±10pt) 전에 종가가 시작가에서 반대 방향으로 10pt 이상
@@ -4065,14 +4079,25 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
             seg = _fresh_seg(i, nd, b["c"], cvd_i)
             seg["hi"] = seg["lo"] = b["c"]
             continue
-        # 전환 판정 (확립된 세그먼트, 최소 3봉 경과)
+        # 전환 판정 (확립된 세그먼트, 최소 6봉=30분 경과)
         established = abs(seg["ext"] - seg["start_px"]) >= 10
-        if established and i - seg["start_i"] >= 3:
+        if established and i - seg["start_i"] >= 6:
             sig = _pillars(i, seg)
-            vals = [v for v in sig.values() if v is not None]
-            if len(vals) >= 2 and all(vals):
+            # 가격 신호(①VWAP ②방어선)가 둘 다 충족되면 확정. 하나가 N/A면
+            # 남은 하나 + CVD로 확정. CVD 단독으로는 확정하지 않는다.
+            core = [sig["vwap"], sig["orr"]]
+            core_avail = [v for v in core if v is not None]
+            confirmed = bool(core_avail) and all(core_avail) and \
+                (len(core_avail) == 2 or sig["cvd"] is True)
+            # 확정 쿨다운 45분: 진짜 전환이 45분 안에 두 번 확정되는 경우는
+            # 드물고, 횡보 휩소 확정 연발을 막는다. 쿨다운 중 조건이 유지되면
+            # 쿨다운이 끝난 봉에서 확정되고, 가격이 되돌아가면 확정 없이 끝난다.
+            if confirmed and last_flip_end is not None and (b["m"] + 5) - last_flip_end < 45:
+                confirmed = False
+            if confirmed:
+                last_flip_end = b["m"] + 5
                 nd = -seg["dir"]
-                flips.append({"at": _hm(b["m"] + 10), "end_min": b["m"] + 10,
+                flips.append({"at": _hm(b["m"] + 5), "end_min": b["m"] + 5,
                               "from": "up" if seg["dir"] > 0 else "down",
                               "to": "up" if nd > 0 else "down",
                               "px": round(b["c"], 1)})  # 확정가 (전환 봉 종가) — 무효화 판정 기준
@@ -4081,17 +4106,18 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
                 continue
 
     # 현재 세그먼트 표시 정보 + 실시간 신호
-    last_i = len(bars10) - 1
+    last_i = len(bars5) - 1
     if seg["dir"]:
         out["seg_dir"] = "up" if seg["dir"] > 0 else "down"
         out["seg_from"] = _hm(seg["from_min"])
         out["seg_change"] = round(seg["ext"] - seg["start_px"], 1)
         out["defense"] = round(seg["defense"], 1) if seg["defense"] is not None else None
         sig = _pillars(last_i, seg)
-        # ②번 실시간 보정: 현재가도 방어선 밖에 있어야 유지로 인정
+        # ②번 실시간 보정: 현재가도 방어선 버퍼 밖에 있어야 유지로 인정
         if sig["orr"] and seg["defense"] is not None:
-            cur_px = spx_p or bars10[-1]["c"]
-            sig["orr"] = bool((cur_px - seg["defense"]) * (1 if seg["dir"] > 0 else -1) < 0)
+            cur_px = spx_p or bars5[-1]["c"]
+            _buf_def = max(2.0, em_pt * 0.04) if em_pt else 2.0
+            sig["orr"] = bool((cur_px - seg["defense"]) * (1 if seg["dir"] > 0 else -1) < -_buf_def)
         out["signals"] = sig
         vals = [v for v in sig.values() if v is not None]
         out["sig_total"] = len(vals)
@@ -4145,7 +4171,7 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
     invalidated = False
     if last_flip and last_flip.get("px") is not None:
         _ds = 1 if last_flip.get("to") == "up" else -1
-        _cur = spx_p or (bars10[-1]["c"] if bars10 else None)
+        _cur = spx_p or (bars5[-1]["c"] if bars5 else None)
         if _cur is not None and (_cur - last_flip["px"]) * _ds < -inv_thresh:
             invalidated = True
         if not invalidated:
@@ -4192,14 +4218,14 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
             out["new_warn"] = {
                 "seg_from": out["seg_from"], "seg_dir": out["seg_dir"],
                 "sig_count": out["sig_count"], "sig_total": out["sig_total"],
-                "at": _hm(bars10[-1]["m"] + 10) if bars10 else "",
+                "at": _hm(bars5[-1]["m"] + 5) if bars5 else "",
             }
     # 조기 경보 텔레그램 트리거 (2026-12-16, James 요청) — 경보/확정보다 먼저 오는
     # 5분봉 기준 미확정 신호. 확립 세그먼트에서 마지막 완료 5분봉 종가가 방어선을
     # 넘고, VWAP 신호가 유효하면 VWAP 반대편에서 마감하면 세그먼트당 1회.
     # 확정 조건은 그대로라 확실성은 안 약해지고, 빠른 heads-up만 추가된다.
     if out["state"] in ("hold", "watch") and seg["dir"] and seg["defense"] is not None \
-            and abs(seg["ext"] - seg["start_px"]) >= 10 and last_i - seg["start_i"] >= 3:
+            and abs(seg["ext"] - seg["start_px"]) >= 10 and last_i - seg["start_i"] >= 6:
         ds = 1 if seg["dir"] > 0 else -1
         _cv = _ctp = 0.0
         _last5 = None
