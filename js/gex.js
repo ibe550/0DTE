@@ -354,7 +354,7 @@ function initChartInteraction() {
             _gSetText('tt-put-vol', (s.put_vol ?? 0).toLocaleString());
 
             tt.classList.remove('hidden');
-            const ttW = 190, ttH = 190;
+            const ttW = tt.offsetWidth || 190, ttH = tt.offsetHeight || 190;
             let ttLeft = closest.x + 16;
             if (ttLeft + ttW > rect.width) ttLeft = closest.x - ttW - 10;
             ttLeft = Math.max(4, Math.min(Math.max(4, rect.width - ttW - 4), ttLeft));
