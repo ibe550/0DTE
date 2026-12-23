@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v21"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v21 2026-12-23 (rev-inv kv_claim 1회화·BVC 메모 최신 1벌·토큰 중복 분기/원자 읽기·무발표일 OpEx·레벨 기준일 라벨)
+DASHBOARD_VERSION = "dashboard-v22"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v22 2026-12-23 (대형주 뉴스 자체 감시 속보 알람: 30분 신선도·재료 키워드 필터·해시 중복 방지·종목 2시간 쿨다운)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -3170,10 +3170,280 @@ def _check_leader_news(spx_p, now_et):
                 if claimed:
                     kv_release(key, claim_val)
                 continue
+            if hl:
+                # 뉴스 자체 감시 알람과 해시 공유: 같은 헤드라인을 속보로
+                # 다시 보내지 않게 선점해 둔다 (실패해도 가격 알람은 유효).
+                try:
+                    if KV_AVAILABLE:
+                        kv_claim(_news_watch_hash_key(sym, hl["title"]), 36 * 3600)
+                    _NEWS_WATCH_HASH_MEM.add(_news_watch_hash_key(sym, hl["title"]))
+                except Exception:
+                    logger.warning("leader headline hash claim failed: %s", sym,
+                                   exc_info=True)
             sent.append({"symbol": sym, "pct": q["pct"],
                          "headline": hl["title"] if hl else None})
     except Exception:
         logger.exception("leader news check failed")
+    return sent or None
+
+
+# ── 대형주 뉴스 자체 감시 알람 (2026-12-23 James 요청) ──
+# 기존 ±3% 가격 알람은 뉴스가 나와도 가격이 안 움직이면 침묵한다.
+# 이 알람은 신선한 헤드라인 자체가 트리거다. James 선호(확실한 알람
+# 한 번 > 자주 오는 알람)에 맞춰 스팸 방지를 겹으로 건다:
+#   ① 헤드라인 나이 30분 이내만 후보 (발행 시각 확인 불가면 제외)
+#   ② 재료성 키워드 필터 통과한 것만 (아래 목록, 보수적으로 유지 —
+#      놓치는 것보다 스팸이 더 나쁘다)
+#   ③ 같은 헤드라인 해시 KV 원자 선점 (가격 알람과 해시 공유)
+#   ④ 종목당 2시간 쿨다운, 사이클당 최대 2건
+# 장 마감 후 차단은 _tg_send 게이트, 휴장일은 여기서도 차단한다.
+# check_shock가 정규장만 도므로 장전 뉴스는 개장 직후 30분 안에 든
+# 것만 잡힌다 (새벽 뉴스는 기존 장전 브리핑 몫).
+_NEWS_WATCH_MAX_AGE_SEC = 30 * 60
+_NEWS_WATCH_COOLDOWN_SEC = 2 * 3600
+_NEWS_WATCH_MAX_PER_CYCLE = 2
+_NEWS_WATCH_CACHE_TTL = 240.0   # 크론 5분 주기보다 짧게 — 매 사이클 신선 조회
+_NEWS_WATCH_ERR_TTL = 90.0
+
+# 재료성 키워드 (영문 헤드라인 기준). 실적·가이던스·대형 계약·규제
+# 승인/조사/소송·등급변경·수출규제·인수합병·리콜·파업·경영진 교체·
+# 거래정지처럼 주가를 실제로 움직이는 사건만. "deal/partnership/launch"
+# 같은 일상 단어는 오탐이 많아 넣지 않는다.
+_NEWS_WATCH_KEYWORDS = (
+    # 실적·가이던스
+    "earnings", "guidance", "beats estimates", "misses estimates",
+    "raises outlook", "lowers outlook", "cuts outlook", "profit warning",
+    # 대형 계약·수주
+    "contract", "wins order", "supply agreement",
+    # 규제 승인·조사·소송
+    "fda approval", "approved", "clearance", "lawsuit", "sues", "sued",
+    "investigation", "probe", "antitrust", "subpoena", "charged with",
+    "fraud", "export controls", "export restrictions", "sanctions",
+    "tariffs", "ban on",
+    # 등급·목표주가
+    "upgrade", "downgrade", "price target",
+    # 인수합병·자본
+    "acquire", "acquisition", "merger", "takeover", "buyout",
+    "buyback", "dividend increase", "dividend cut",
+    # 운영 사건
+    "recall", "strike", "layoffs", "job cuts", "trading halt",
+    "bankruptcy", "resigns", "steps down",
+)
+_NEWS_WATCH_KW_RE = re_lib.compile(
+    r"\b(?:" + "|".join(re_lib.escape(k) for k in _NEWS_WATCH_KEYWORDS) + r")\b",
+    re_lib.IGNORECASE)
+# 의견·추천성 기사 제외 (키워드가 있어도 재료가 아님)
+_NEWS_WATCH_EXCLUDE_RE = re_lib.compile(
+    r"should you|why .* stock|prediction|motley fool|best stocks? to buy|"
+    r"stock to buy|analysts? (?:say|expect)|here'?s why|what to know",
+    re_lib.IGNORECASE)
+
+_NEWS_WATCH_CACHE = {}        # sym -> (만료시각, [헤드라인...])
+_NEWS_WATCH_CACHE_LOCK = threading.Lock()
+_NEWS_WATCH_KEY_LOCKS = {}    # single-flight
+_NEWS_WATCH_HASH_MEM = set()  # 발송/선점 확인된 헤드라인 해시 키 (메모리 가드)
+_NEWS_WATCH_CD_MEM = {}       # sym -> 마지막 발송 시각
+
+
+def _news_watch_hash_key(sym, title):
+    """헤드라인 중복 방지 키. 제목 정규화 후 해시 — 가격 알람과 공유."""
+    norm = re_lib.sub(r"[^a-z0-9 ]", " ", (title or "").lower())
+    norm = re_lib.sub(r"\s+", " ", norm).strip()
+    return f"leader-hl:{sym}:{hashlib.sha1(norm.encode()).hexdigest()[:16]}"
+
+
+def _news_watch_material(title):
+    """재료성 필터: 제외 패턴이 아니고 재료 키워드가 있어야 한다."""
+    if not title or _NEWS_WATCH_EXCLUDE_RE.search(title):
+        return False
+    return bool(_NEWS_WATCH_KW_RE.search(title))
+
+
+def _leader_headlines_fresh_fetch(sym, name):
+    """최근 1시간 RSS에서 발행 시각이 확인되는 헤드라인 목록.
+    반환 (items, is_err). items: [{title, source, pub_ts}] 최신순."""
+    try:
+        en = LEADER_EN_NAMES.get(sym)
+        terms = [sym] + ([en] if en else [name])
+        q = "%20OR%20".join(t.replace(" ", "%20") for t in terms)
+        url = (f"https://news.google.com/rss/search?q=({q})+when:1h"
+               "&hl=en-US&gl=US&ceid=US:en")
+        r = requests.get(url, headers=HEADERS, timeout=4.0)
+        if r.status_code != 200:
+            return [], True
+        root = ET_xml.fromstring(r.text)
+        now_ts = time.time()
+        items = []
+        for it in root.findall(".//item"):
+            title = it.findtext("title", "")
+            source = title.rsplit(" - ", 1)[1] if " - " in title else ""
+            title = title.rsplit(" - ", 1)[0] if " - " in title else title
+            title = title.strip()
+            if not title:
+                continue
+            if title.startswith("META_") or (title.isupper() and "_" in title):
+                continue
+            if re_lib.search(r"[A-Z]{2,5}\d{6}[CP]\d{8}", title):
+                continue
+            pub = it.findtext("pubDate", "")
+            if not pub:
+                continue  # 신선도 확인 불가 — 속보 후보에서 제외
+            try:
+                from email.utils import parsedate_to_datetime
+                pub_ts = parsedate_to_datetime(pub).timestamp()
+            except Exception:
+                continue
+            if now_ts - pub_ts > 3600:
+                continue
+            items.append({"title": title, "source": source.strip(),
+                          "pub_ts": pub_ts})
+        items.sort(key=lambda x: -x["pub_ts"])
+        return items, False
+    except Exception:
+        logger.exception("news watch fetch failed: %s", sym)
+        return [], True
+
+
+def _leader_headlines_fresh(sym, name):
+    """캐시+single-flight 래퍼. 기존 _HL_CACHE와 키가 겹치지 않는
+    전용 캐시를 쓴다 (나이 기준·TTL이 다름)."""
+    with _NEWS_WATCH_CACHE_LOCK:
+        _hit = _NEWS_WATCH_CACHE.get(sym)
+        _klock = _NEWS_WATCH_KEY_LOCKS.setdefault(sym, threading.Lock())
+    if _hit and time.time() < _hit[0]:
+        return _hit[1]
+    with _klock:
+        with _NEWS_WATCH_CACHE_LOCK:
+            _hit = _NEWS_WATCH_CACHE.get(sym)
+        if _hit and time.time() < _hit[0]:
+            return _hit[1]
+        _items, _is_err = _leader_headlines_fresh_fetch(sym, name)
+        with _NEWS_WATCH_CACHE_LOCK:
+            while len(_NEWS_WATCH_CACHE) > 32:
+                _NEWS_WATCH_CACHE.pop(next(iter(_NEWS_WATCH_CACHE)))
+            _NEWS_WATCH_CACHE[sym] = (
+                time.time() + (_NEWS_WATCH_ERR_TTL if _is_err
+                               else _NEWS_WATCH_CACHE_TTL), _items)
+        return _items
+
+
+def _leader_headlines_fresh_peek(sym):
+    """캐시 선확인. (히트 여부, items) — 히트면 풀 제출 없이 쓴다."""
+    with _NEWS_WATCH_CACHE_LOCK:
+        _hit = _NEWS_WATCH_CACHE.get(sym)
+    if _hit and time.time() < _hit[0]:
+        return True, _hit[1]
+    return False, []
+
+
+def send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et):
+    """대형주 속보 텔레그램. 장 마감 후 차단은 _tg_send 게이트가 한다."""
+    if _is_market_holiday(now_et):
+        return {"status": "skipped", "reason": "휴장일"}
+    token = os.environ.get("TELEGRAM_BOT_TOKEN") or ""
+    chat_ids = _tg_chat_ids()
+    if not token or not chat_ids:
+        return {"status": "error", "reason": "환경변수 누락"}
+    age_min = max(0.0, (time.time() - hl["pub_ts"]) / 60.0)
+    src = f" ({hl['source']})" if hl.get("source") else ""
+    sym_txt = f"{sym} ({name})" + (f" {pct:+.1f}%" if pct is not None else "")
+    msg = _tg_msg(
+        f"📰 대형주 속보 · {sym} · {now_et.strftime('%H:%M')} ET",
+        [("종목", sym_txt),
+         ("뉴스", f"{hl['title']}{src} · {age_min:.0f}분 전"),
+         ("SPX", f"{spx_p:,.2f}" if spx_p else "N/A")],
+    )
+    results = _tg_send(token, chat_ids, msg, timeout=10)
+    oks = [r["ok"] for r in results]
+    return {"status": "sent" if all(oks) else ("partial" if any(oks) else "error"),
+            "results": oks}
+
+
+def _check_leader_news_watch(spx_p, now_et):
+    """뉴스 자체 감시: 30분 이내 재료성 헤드라인이 뜨면 속보 발송.
+    가격 알람(_check_leader_news) 뒤에 실행돼 같은 헤드라인은 해시
+    선점으로 한 번만 나간다. 단계 전체 6초 데드라인."""
+    if now_et.weekday() >= 5 or _is_market_holiday(now_et):
+        return None
+    sent = []
+    _deadline = time.time() + 6.0
+
+    def _wait(f):
+        remain = _deadline - time.time()
+        if not f or remain <= 0:
+            return []
+        try:
+            return f.result(timeout=remain) or []
+        except Exception:
+            return []
+
+    try:
+        # 캐시 히트는 제출 없이, 미스만 병렬 제출
+        futs, headlines = {}, {}
+        for sym, name in LEADER_SYMBOLS:
+            _hit, _items = _leader_headlines_fresh_peek(sym)
+            if _hit:
+                headlines[sym] = _items
+            else:
+                futs[sym] = _ext_submit(_leader_headlines_fresh, sym, name)
+        for sym, _name in LEADER_SYMBOLS:
+            if sym in futs:
+                headlines[sym] = _wait(futs[sym])
+
+        now_ts = time.time()
+        candidates = []  # (나이초, sym, name, hl)
+        for sym, name in LEADER_SYMBOLS:
+            # 종목 쿨다운 (메모리 우선 — KV 쓰기 절약)
+            if now_ts - _NEWS_WATCH_CD_MEM.get(sym, 0) < _NEWS_WATCH_COOLDOWN_SEC:
+                continue
+            for hl in headlines.get(sym) or []:
+                age = now_ts - hl["pub_ts"]
+                if age > _NEWS_WATCH_MAX_AGE_SEC:
+                    continue
+                if not _news_watch_material(hl["title"]):
+                    continue
+                if _news_watch_hash_key(sym, hl["title"]) in _NEWS_WATCH_HASH_MEM:
+                    continue
+                candidates.append((age, sym, name, hl))
+                break  # 종목당 최신 재료 헤드라인 1건만
+        candidates.sort(key=lambda c: c[0])
+
+        for _age, sym, name, hl in candidates:
+            if len(sent) >= _NEWS_WATCH_MAX_PER_CYCLE:
+                break
+            hash_key = _news_watch_hash_key(sym, hl["title"])
+            hash_val = secrets_lib.token_hex(8)
+            claimed = kv_claim(hash_key, 36 * 3600, hash_val) if KV_AVAILABLE else None
+            if claimed is False:
+                _NEWS_WATCH_HASH_MEM.add(hash_key)
+                continue
+            cd_key = f"leader-news-cd:{now_et.strftime('%Y-%m-%d')}:{sym}"
+            cd_val = secrets_lib.token_hex(8)
+            cd = kv_claim(cd_key, _NEWS_WATCH_COOLDOWN_SEC, cd_val) if KV_AVAILABLE else None
+            if cd is False:
+                # 쿨다운 중 — 해시는 선점된 채로 둬 같은 뉴스를 다시
+                # 평가하지 않는다 (30분 창이 쿨다운보다 짧아 어차피 만료).
+                _NEWS_WATCH_HASH_MEM.add(hash_key)
+                _NEWS_WATCH_CD_MEM[sym] = now_ts
+                continue
+            _q = _cache_peek(f"yahoo_leader:rth:{sym}", max_age=600)
+            pct = _q.get("pct") if isinstance(_q, dict) else None
+            res = send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et)
+            if res.get("status") == "error":
+                # 발송 실패 시 선점 해제해 다음 사이클 재시도
+                if claimed:
+                    kv_release(hash_key, hash_val)
+                if cd:
+                    kv_release(cd_key, cd_val)
+                continue
+            _NEWS_WATCH_HASH_MEM.add(hash_key)
+            _NEWS_WATCH_CD_MEM[sym] = time.time()
+            if len(_NEWS_WATCH_HASH_MEM) > 512:
+                _NEWS_WATCH_HASH_MEM.clear()
+                _NEWS_WATCH_HASH_MEM.add(hash_key)
+            sent.append({"symbol": sym, "headline": hl["title"]})
+    except Exception:
+        logger.exception("news watch check failed")
     return sent or None
 
 
@@ -5666,6 +5936,12 @@ def check_shock(request: Request):
     except Exception:
         logger.exception("check-shock leader failed")
 
+    news_watch = None
+    try:
+        news_watch = _check_leader_news_watch(spx_p, now_et)
+    except Exception:
+        logger.exception("check-shock news watch failed")
+
     rev_tg = {}
     try:
         vwap_c = compute_vwap(spy_5m_bars, ratio, now_et) if spy_5m_bars else None
@@ -5727,7 +6003,8 @@ def check_shock(request: Request):
             tg = {"status": "error"}
     return {"status": "checked",
             "alert": shock_alert.get("title") if shock_alert.get("active") else None,
-            "telegram": tg, "leader": leader, "reversal": rev_tg,
+            "telegram": tg, "leader": leader, "news_watch": news_watch,
+            "reversal": rev_tg,
             "early_warning": early_tg, "fifty": fifty_tg, "ma": ma_tg,
             "now_et": now_et.strftime("%m/%d %H:%M ET")}
 
