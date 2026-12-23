@@ -11,7 +11,7 @@ import secrets as secrets_lib
 import time
 import threading
 
-# DEPLOY_MARKER: dashboard-v5 2026-12-22 (감사 전 항목 수정)
+# DEPLOY_MARKER: dashboard-v6 2026-12-22 (캐시 락·single-flight·공유 스레드풀)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -83,15 +83,54 @@ def _parse_val(s):
 
 _CACHE = {}
 _REFRESHING = set()
-
-
+_INFLIGHT = {}  # key -> {"event": Event, "val": 결과} 동기 계산 single-flight용
 _CACHE_LOCK = threading.Lock()
+# SWR 백그라운드 갱신 전용 풀 — 갱신마다 스레드를 새로 만들지 않는다.
+# 대기열이 차면 갱신을 건너뛴다 (다음 폴링에서 다시 시도).
+_REFRESH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cache-refresh")
+_REFRESH_PENDING = 0
+_REFRESH_PENDING_MAX = 16
+# market-data 섹션 병렬 조회용 공유 풀 — 요청이 겹쳐도 스레드 총량이 고정된다
+_MD_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="market-data")
 
 
 def cache_age(key):
     """캐시 항목 나이(초). 없으면 None — stale 표시·판정 게이트용 (감사 N3/A6)."""
-    hit = _CACHE.get(key)
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
     return (time.time() - hit[0]) if hit else None
+
+
+def _spawn_refresh(key, fn):
+    """SWR 백그라운드 갱신을 전용 풀에 제출. 호출 전에 _REFRESHING 선점 완료 상태여야 한다."""
+    global _REFRESH_PENDING
+    with _CACHE_LOCK:
+        if _REFRESH_PENDING >= _REFRESH_PENDING_MAX:
+            _REFRESHING.discard(key)
+            return
+        _REFRESH_PENDING += 1
+
+    def _bg():
+        global _REFRESH_PENDING
+        try:
+            v = fn()
+            if v is not None:
+                with _CACHE_LOCK:
+                    _CACHE[key] = (time.time(), v)
+        except Exception:
+            logger.exception("cache background refresh failed: %s", key)
+        finally:
+            with _CACHE_LOCK:
+                _REFRESHING.discard(key)
+                _REFRESH_PENDING -= 1
+
+    try:
+        _REFRESH_POOL.submit(_bg)
+    except Exception:
+        logger.exception("cache refresh submit failed: %s", key)
+        with _CACHE_LOCK:
+            _REFRESHING.discard(key)
+            _REFRESH_PENDING -= 1
 
 
 def cached(key, ttl, fn, max_stale=None):
@@ -99,43 +138,78 @@ def cached(key, ttl, fn, max_stale=None):
     - 신선하면(TTL 내) 캐시 반환
     - 만료했지만 유예 구간(TTL×3) 안이면 옛 값을 즉시 반환하고 백그라운드로 갱신
       → 폴링이 느린 외부 조회(Schwab 등)를 기다리지 않아 응답이 일정해진다
-    - 유예 구간도 지났거나 캐시가 없으면 동기 계산 (기존 동작)
+    - 유예 구간도 지났거나 캐시가 없으면 동기 계산. 동시 요청은 single-flight로
+      한 번만 계산하고 나머지는 그 결과를 기다린다 (thundering herd 방지).
     - 갱신 실패 시 옛 값 반환은 max_stale(기본 TTL×10, 최소 300초)까지만 —
       그 이상 낡은 값은 실시간처럼 표시/판정하지 않고 None을 반환한다 (감사 N3/A6).
+    모든 _CACHE/_REFRESHING/_INFLIGHT 접근은 _CACHE_LOCK 아래에서 한다.
     """
     if max_stale is None:
         max_stale = max(300.0, ttl * 10)
     now = time.time()
-    hit = _CACHE.get(key)
-    if hit:
-        age = now - hit[0]
-        if age < ttl:
+    spawn = False
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit:
+            age = now - hit[0]
+            if age < ttl:
+                return hit[1]
+            if age < ttl * 3:
+                if key not in _REFRESHING:
+                    _REFRESHING.add(key)  # 확인+선점을 락 안에서 원자적으로
+                    spawn = True
+                stale_val = hit[1]
+                if spawn:
+                    pass
+                else:
+                    return stale_val
+            else:
+                stale_val = None
+        else:
+            stale_val = None
+        if spawn:
+            pass
+        else:
+            entry = _INFLIGHT.get(key)
+            if entry is None:
+                entry = {"event": threading.Event(), "val": None}
+                _INFLIGHT[key] = entry
+                leader = True
+            else:
+                leader = False
+    if spawn:
+        _spawn_refresh(key, fn)
+        return stale_val
+    if not leader:
+        # 다른 스레드가 계산 중 — 결과를 기다려 공유한다 (재계산 폭주 방지)
+        entry["event"].wait(timeout=15)
+        val = entry["val"]
+        if val is not None:
+            return val
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+        if hit and (time.time() - hit[0]) <= max_stale:
             return hit[1]
-        if age < ttl * 3 and key not in _REFRESHING:
-            with _CACHE_LOCK:
-                _REFRESHING.add(key)
-
-            def _bg():
-                try:
-                    v = fn()
-                    if v is not None:
-                        _CACHE[key] = (time.time(), v)
-                except Exception:
-                    logger.exception("cache background refresh failed: %s", key)
-                finally:
-                    with _CACHE_LOCK:
-                        _REFRESHING.discard(key)
-
-            threading.Thread(target=_bg, daemon=True).start()
-            return hit[1]
-    val = fn()
+        return None
+    val = None
+    try:
+        val = fn()
+    except Exception:
+        logger.exception("cache compute failed: %s", key)
+        val = None
+    with _CACHE_LOCK:
+        if val is not None:
+            _CACHE[key] = (time.time(), val)
+        entry["val"] = val
+        _INFLIGHT.pop(key, None)
+        hit = _CACHE.get(key)
+    entry["event"].set()
     if val is not None:
-        _CACHE[key] = (now, val)
         return val
-    if hit and (now - hit[0]) <= max_stale:
+    if hit and (time.time() - hit[0]) <= max_stale:
         return hit[1]
     if hit:
-        logger.warning("cache stale beyond limit: %s age=%.0fs", key, now - hit[0])
+        logger.warning("cache stale beyond limit: %s age=%.0fs", key, time.time() - hit[0])
     return None
 
 
@@ -4192,6 +4266,14 @@ def analyze_tf(candles):
     return {"score": round(score, 1), "status": label, "tone": tone}
 
 
+def _em_today(gex, now_et):
+    """당일 만기 EM만 반환. 16:00 이후 내일 만기 EM으로 바뀌어도
+    당일 판정(전환 무효화·노이즈)에 섞이지 않게 한다 (감사 N11)."""
+    if isinstance(gex, dict) and gex.get("em_expiration") == now_et.date().isoformat():
+        return gex.get("em_pt")
+    return None
+
+
 def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et, econ_events, em_pt=None):
     """장중 추세 전환 감지 (전 구간) — '직전 확립 추세'가 깨졌는지 신호로 판정.
     세그먼트 방식: 완료된 5분봉을 순서대로 걸으며 추세 구간을 확정하고, 전환이
@@ -4797,10 +4879,7 @@ def check_shock(request: Request):
     except Exception:
         logger.exception("check-shock gex failed")
         gex = None
-    # 당일 만기 EM만 당일 판정에 사용 (감사 N11)
-    em_today = None
-    if isinstance(gex, dict) and gex.get("em_expiration") == now_et.date().isoformat():
-        em_today = gex.get("em_pt")
+    em_today = _em_today(gex, now_et)  # 당일 만기 EM만 당일 판정에 사용 (감사 N11)
 
     try:
         es_c = get_es_candles(token, "10m")
@@ -5267,7 +5346,8 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
     r_key, c_key = normalize_tf(rsi_tf), normalize_tf(cvd_tf)
     spy_tf_set = {"1h", "15m", "5m", "1m", c_key}
 
-    ex = ThreadPoolExecutor(max_workers=10)
+    ex = _MD_POOL  # 요청마다 풀을 만들지 않는다 (스레드 폭증 방지)
+    _md_futures = []
     try:
         f_spy_all = {k: ex.submit(get_candles, token, "spy", k) for k in spy_tf_set}
         f_es_all = {k: ex.submit(get_es_candles, token, k) for k in spy_tf_set}
@@ -5275,6 +5355,8 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         f_gex = ex.submit(get_gex, token, spx_p, ratio_q, now_et, opt_width)
         f_cal = ex.submit(cached, "econ_events_data", 1800, fetch_global_econ_calendar)
         f_news = ex.submit(fetch_flash_market_news)
+        _md_futures = (list(f_spy_all.values()) + list(f_es_all.values())
+                       + [f_spx_r, f_gex, f_cal, f_news])
 
         # 데드라인 기반 수집: 느린 섹션은 폴백으로 대체하고 전체 응답을 보호
         # (미완료 작업은 백그라운드에서 계속되어 캐시를 채움 — 다음 폴링에서 반영)
@@ -5287,7 +5369,10 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         _ = _safe_result(f_cal)
         _ = _safe_result(f_news)
     finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+        # 공유 풀은 종료하지 않는다. 데드라인을 넘긴 미실행 작업만 취소해
+        # 오래된 요청의 작업이 풀에 쌓이지 않게 한다 (실행 중 작업은 캐시를 채움).
+        for _fut in _md_futures:
+            _fut.cancel()
 
     spy_5m = spy_all_c.get("5m")
     ratio = ratio_q or (_safe_ratio(spx_p, spy_5m["candles"][-1].get("c"))
@@ -5430,10 +5515,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         cvd_fixed = cvd
     cvd_det = cvd_fixed
 
-    # 당일 만기 EM만 당일 판정에 사용 (감사 N11)
-    em_today = None
-    if isinstance(gex, dict) and gex.get("em_expiration") == now_et.date().isoformat():
-        em_today = gex.get("em_pt")
+    em_today = _em_today(gex, now_et)  # 당일 만기 EM만 당일 판정에 사용 (감사 N11)
 
     # 1분봉 MA 단계 — 예외 격리 (감사 A7)
     ma_stage, ma_events = None, []
