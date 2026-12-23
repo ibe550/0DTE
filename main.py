@@ -3966,8 +3966,10 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
     abs_pin_val = 0.0
     if by_strike:
         top_pin = max(by_strike, key=lambda s: s.get("abs_gex_m", 0))
-        abs_pin_strike = top_pin["strike"]
-        abs_pin_val = top_pin["abs_gex_m"]
+        # OI가 없어 전부 0이면 핀 행사가를 만들지 않는다 (밤 시간 N/A 표시)
+        if top_pin["abs_gex_m"] > 0:
+            abs_pin_strike = top_pin["strike"]
+            abs_pin_val = top_pin["abs_gex_m"]
 
     # Max Pain: 옵션 매도자(작성자) 전체 손실이 최소화되는 행사가.
     # 0DTE 만일에는 핀 효과로 종가가 Max Pain 근처로 끌려가는 경향.
