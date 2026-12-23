@@ -163,8 +163,8 @@ function renderOvernight(o) {
 function renderReversal(r) {
     const panel = $('rev-panel');
     if (!panel) return;
-    if (!r || !r.available) { panel.style.display = 'none'; _revPrevConfAt = undefined; return; }
-    panel.style.display = 'block';
+    if (!r || !r.available) { panel.classList.add('hidden'); _revPrevConfAt = undefined; return; }
+    panel.classList.remove('hidden');
     const badge = $('rev-badge');
     const segTxt = r.seg_dir === 'up' ? `현재 추세 ▲ 상승 · ${r.seg_from || ''}부터 ${r.seg_change > 0 ? '+' : ''}${r.seg_change}pt`
         : (r.seg_dir === 'down' ? `현재 추세 ▼ 하락 · ${r.seg_from || ''}부터 ${r.seg_change}pt` : '뚜렷한 추세 없음');
@@ -195,10 +195,10 @@ function renderReversal(r) {
     $('rev-sigs').innerHTML = chip('VWAP 반대 마감', s.vwap) + chip('구조 방어선 돌파', s.orr) + chip('CVD 반전', s.cvd);
     const ev = $('rev-event'), ne = r.next_event;
     if (ne) {
-        ev.style.display = 'block';
+        ev.classList.remove('hidden');
         ev.innerText = ne.mins > 0 ? `⚠️ ${ne.time} 지표 임박 (${ne.mins}분 전): ${ne.title} — 전환 주의 구간`
                                    : `⚠️ ${ne.time} 지표 발표 직후: ${ne.title}`;
-    } else ev.style.display = 'none';
+    } else ev.classList.add('hidden');
     // 새 확정 발생 시 1회 소리 (기존 🔊 토글 연동, 첫 렌더에서는 울리지 않음)
     if (_revPrevConfAt !== undefined && r.confirmed_at && r.confirmed_at !== _revPrevConfAt
         && typeof soundOn !== 'undefined' && soundOn && typeof _beep === 'function') {
@@ -215,8 +215,8 @@ function toggleVp() {
     const body = document.getElementById('vp-body');
     const btn = document.getElementById('vp-toggle');
     if (!body || !btn) return;
-    const open = body.style.display === 'none';
-    body.style.display = open ? '' : 'none';
+    const open = body.classList.contains('hidden');
+    body.classList.toggle('hidden', !open);
     btn.textContent = open ? '▼ 접기' : '▶ 펼쳐보기';
 }
 
