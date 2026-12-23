@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v12"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v12 2026-12-23 (휴장 게이지·조기폐장 봉절단/ratio·overnight 병렬 데드라인·토큰 CAS 거절·신년 토요일 예외)
+DASHBOARD_VERSION = "dashboard-v13"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v13 2026-12-23 (CVD TF 10m 고정·ext 풀 포화 방지·토큰 dead 재확인·RSS 데드라인·휴장 체인 스킵·마감 후 rev 쓰기 차단)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -96,8 +96,11 @@ _MD_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="market-data")
 # 외부(Yahoo/RSS) 조회용 공유 풀 — 요청마다 풀을 만들면 with 종료 시
 # shutdown(wait=True)가 느린 스레드를 기다려 요청 예산을 넘긴다.
 # 공유 풀 + 동시 실행 상한(세마포어)으로 스레드·대기열을 bounded하게 유지.
-_EXT_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="ext-fetch")
-_EXT_SEM = threading.BoundedSemaphore(24)
+# 콜드 캐시 overnight 1건(지수4+주도주10+기준가1+이벤트1+헤드라인 최대6=22)에
+# get_all_quotes 폴백(최대 ~12)이 겹쳐도 포화 스킵이 나지 않는 크기.
+# 정상 폴링에서는 _build_overnight가 캐시 히트를 제출 없이 쓰므로 실사용은 훨씬 적다.
+_EXT_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="ext-fetch")
+_EXT_SEM = threading.BoundedSemaphore(40)
 
 
 def _ext_submit(fn, *args, **kwargs):
@@ -1456,8 +1459,30 @@ def get_schwab_token(force_refresh=False):
                 if token and _token_is_dead(token):
                     logger.warning("schwab token save rejected (dead) - not returning it")
                     return None, "Schwab 토큰 폐기됨 (재갱신 필요)"
+                # 거절 사유 구분: 다른 인스턴스가 이 토큰을 401 폐기해 KV
+                # dead 마커에만 올리고 새 토큰은 아직 안 쓴 상태면 로컬
+                # dead 목록에는 없어 위 검사를 통과한다. KV 마커를 직접
+                # 대조해 폐기된 토큰을 반환하지 않는다.
+                _kv_dead = kv_get(KV_KEY_ACCESS_DEAD)
+                if token and _kv_dead is not KV_ERROR and _kv_dead:
+                    _dead_list = None
+                    try:
+                        _dec = json.loads(_kv_dead)
+                        if isinstance(_dec, list):
+                            _dead_list = _dec
+                    except Exception:
+                        _dead_list = None
+                    if (_dead_list is not None and token in _dead_list) or _kv_dead == token:
+                        with _TOKEN_LOCK:
+                            _token_mark_dead(token)
+                            if _TOKEN["value"] == token:
+                                _TOKEN["value"] = None
+                                _TOKEN["exp"] = 0.0
+                        logger.warning("schwab token save rejected (KV dead marker) - not returning it")
+                        return None, "Schwab 토큰 폐기됨 (재갱신 필요)"
                 _kv_cur = kv_get(KV_KEY_ACCESS)
-                _kv_exp = num(kv_get(KV_KEY_ACCESS_EXP)) if _kv_cur is not KV_ERROR else None
+                _kv_exp_raw = kv_get(KV_KEY_ACCESS_EXP)
+                _kv_exp = num(_kv_exp_raw) if _kv_exp_raw is not KV_ERROR else None
                 if (_kv_cur is not KV_ERROR and _kv_cur and _kv_cur != token
                         and not _token_is_dead(_kv_cur)
                         and _kv_exp and time.time() < _kv_exp - 30):
@@ -2054,7 +2079,11 @@ FED_SPEAKERS = {
 }
 
 
-def fetch_speaker_headline(speaker_key):
+def fetch_speaker_headline(speaker_key, deadline=None):
+    # 예산 소진 시 동기 RSS 호출 금지: 캐시에 있는 것만 쓴다
+    # (cached single-flight 대기가 최대 8초라 예산을 그대로 넘긴다).
+    if deadline is not None and time.time() > deadline - 0.5:
+        return _cache_peek(f"fed_news:{speaker_key}", max_age=1800)
     def _get():
         try:
             url = f"https://news.google.com/rss/search?q=Fed+{speaker_key}+interest+rates&hl=en-US&gl=US&ceid=US:en"
@@ -2104,7 +2133,7 @@ HIGH_IMPACT_KEYWORDS = [
 ]
 
 
-def evaluate_econ_result(title_en, actual_str, forecast_str, previous_str, is_passed, elapsed_sec, market_reaction):
+def evaluate_econ_result(title_en, actual_str, forecast_str, previous_str, is_passed, elapsed_sec, market_reaction, deadline=None):
     t_lower = title_en.lower()
     is_speech = any(w in t_lower for w in ["speaks", "speech", "testifies", "press conference", "panel"])
 
@@ -2114,7 +2143,7 @@ def evaluate_econ_result(title_en, actual_str, forecast_str, previous_str, is_pa
         if not is_passed:
             return {"tag": f"🎙️ {spk['name']} 발언 예정", "tone": "flat", "sentence": f"{spk['stance']} · {spk['note']}"}
 
-        headline = fetch_speaker_headline(speaker_key) if speaker_key else None
+        headline = fetch_speaker_headline(speaker_key, deadline=deadline) if speaker_key else None
         if headline:
             h_lower = headline.lower()
             is_dovish = any(w in h_lower for w in ["unlikely", "cut", "cool", "ease", "progress", "slow", "no hike", "less likely"])
@@ -2388,19 +2417,6 @@ def _build_overnight(now_et, es_price, deadline=None):
     # 결과 대기를 공유 데드라인으로 캡한다 — 내부 타임아웃(3.5~5초)이
     # 잔여 시간보다 길어도 응답 예산을 넘기지 않는다.
     _pre = (now_et.hour * 60 + now_et.minute) < 570
-    futs = {}
-    lfuts = {}
-    f_prev = f_events = None
-    try:
-        futs = {key: _ext_submit(cached, f"yahoo_idx:{sym}", 120, lambda s=sym: _yahoo_index(s))
-                for key, sym, _n in specs}
-        lfuts = {sym: _ext_submit(cached, f"yahoo_leader:{'pre' if _pre else 'rth'}:{sym}", 120,
-                                  lambda s=sym, p=_pre: _yahoo_leader(s, premarket=p))
-                 for sym, _n in LEADER_SYMBOLS}
-        f_prev = _ext_submit(_yahoo_prev_ref, "ES=F")
-        f_events = _ext_submit(_eu_asia_events, now_et)
-    except Exception:
-        logger.exception("overnight submit failed")
 
     def _await(fut):
         try:
@@ -2408,16 +2424,58 @@ def _build_overnight(now_et, es_price, deadline=None):
         except Exception:
             return None
 
+    # 제출 절약: 신선한 캐시(TTL 내)는 풀 제출 없이 바로 쓴다 — 폴링마다
+    # 16개를 올리면 ext 풀 세마포어를 상시 점유해 다른 조회가 스킵된다.
+    # 데드라인이 이미 소진됐으면 제출 자체를 막고 낡은 캐시만 표시한다
+    # (결과를 기다릴 수 없는 백그라운드 호출은 낭비 + 풀 점유).
+    def _cached_or_submit(key, ttl, fn):
+        hit = _cache_peek(key, max_age=ttl)
+        if hit is not None:
+            return ("val", hit)
+        if _remain() <= 0.2:
+            return ("val", _cache_peek(key, max_age=max(300.0, ttl * 10)))
+        return ("fut", _ext_submit(cached, key, ttl, fn))
+
+    def _resolve(item):
+        if not item:
+            return None
+        kind, payload = item
+        return payload if kind == "val" else _await(payload)
+
+    futs = {}
+    lfuts = {}
+    f_prev = f_events = None
+    try:
+        futs = {key: _cached_or_submit(f"yahoo_idx:{sym}", 120, lambda s=sym: _yahoo_index(s))
+                for key, sym, _n in specs}
+        lfuts = {sym: _cached_or_submit(f"yahoo_leader:{'pre' if _pre else 'rth'}:{sym}", 120,
+                                        lambda s=sym, p=_pre: _yahoo_leader(s, premarket=p))
+                 for sym, _n in LEADER_SYMBOLS}
+        # 기준가·이벤트도 내부 캐시 키로 먼저 본다 (제출 없이 히트 가능)
+        _prev_hit = _cache_peek("yahoo-prev:ES=F", max_age=300)
+        f_prev = ("val", _prev_hit) if _prev_hit is not None else (
+            ("fut", _ext_submit(_yahoo_prev_ref, "ES=F")) if _remain() > 0.2
+            else ("val", _cache_peek("yahoo-prev:ES=F", max_age=3000)))
+        _ev_hit = _cache_peek("econ_events_eu_asia", max_age=900)
+        if _ev_hit is not None or _remain() <= 0.2:
+            # _eu_asia_events는 캐시 원본을 가공하므로 히트 시에도 가공은
+            # 필요하지만 동기 가공은 가볍다 (외부 호출 없음)
+            f_events = ("val", _eu_asia_events(now_et) if _ev_hit is not None else [])
+        else:
+            f_events = ("fut", _ext_submit(_eu_asia_events, now_et))
+    except Exception:
+        logger.exception("overnight submit failed")
+
     try:
         for key, _sym, name in specs:
-            q = _await(futs.get(key))
+            q = _resolve(futs.get(key))
             if q:
                 idx[key] = {"name": name, "pct": q["pct"]}
     except Exception:
         logger.exception("overnight index fetch failed")
     gap = None
     try:
-        prev = _await(f_prev)
+        prev = _resolve(f_prev)
         if es_price and prev:
             gap = round((es_price - prev) / prev * 100, 2)
             if abs(gap) > 20:  # 기준가 오조회 시(2026-10-28 "ES"=Eversource $67.55) 쓰레기 표시 방지
@@ -2430,15 +2488,19 @@ def _build_overnight(now_et, es_price, deadline=None):
         # ~0%로 만들어 주도주 표시가 죽으므로 정규장 기준으로 전환한다.
         _cand = []
         for sym, name in LEADER_SYMBOLS:
-            q = _await(lfuts.get(sym))
+            q = _resolve(lfuts.get(sym))
             if q and abs(q["pct"]) >= 1.0:
                 _cand.append((sym, name, q))
-        # 헤드라인도 병렬 제출 + 데드라인 캡 (종목별 순차 동기 호출 금지)
-        _hfuts = {sym: _ext_submit(cached, f"leader_hl:{sym}", 600,
-                                   lambda s=sym, n=[name]: _leader_headline(s, n, "12h"))
+        # 헤드라인도 병렬 제출 + 데드라인 캡 (종목별 순차 동기 호출 금지).
+        # 표시는 2건뿐이라 등락 큰 순 최대 6건만 조회한다 — 10종목 전부
+        # ±1%인 날 헤드라인 10개 제출이 ext 풀을 포화시키는 것 방지.
+        _cand.sort(key=lambda x: abs(x[2]["pct"]), reverse=True)
+        _cand = _cand[:6]
+        _hfuts = {sym: _cached_or_submit(f"leader_hl:{sym}", 600,
+                                         lambda s=sym, n=[name]: _leader_headline(s, n, "12h"))
                   for sym, name, _q in _cand}
         for sym, name, q in _cand:
-            hl = _await(_hfuts.get(sym))
+            hl = _resolve(_hfuts.get(sym))
             if hl:
                 all_leaders.append({"sym": sym, "name": name, "pct": q["pct"],
                                     "title": hl["title"], "source": hl["source"]})
@@ -2449,7 +2511,7 @@ def _build_overnight(now_et, es_price, deadline=None):
     return {"asia": [idx[k] for k in ("nikkei", "hangseng") if k in idx],
             "europe": [idx[k] for k in ("dax", "ftse") if k in idx],
             "es_gap_pct": gap,
-            "events": _await(f_events) or [],
+            "events": _resolve(f_events) or [],
             "leaders": leaders, "cause": cause}
 
 
@@ -2907,7 +2969,6 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
 
     # 다음 거래일 (주말·공휴일 건너뛰기) — 금요일 16:00 이후면 월요일이 아닌 다음 거래일
     tomorrow = _next_trading_day(today)
-    days_ahead = (tomorrow - today).days
 
     is_tomorrow = False
     target_items = []
@@ -2923,7 +2984,7 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
             # 내일 일정 없음 — 빈 목록 반환 (오늘 일정으로 되돌아가지 않고, 그다음날도 끌어오지 않음)
             return {"items": [], "flash_news": flash_news, "source": "공식 캘린더 + Flash 속보 엔진",
                     "error": None, "target_date": tomorrow.isoformat(), "is_tomorrow": True,
-                    "empty_note": f"{tomorrow.strftime('%m/%d')} 일정 없음 (Veterans Day 등 휴일·무발표일)"}
+                    "empty_note": f"{tomorrow.strftime('%m/%d')} 일정 없음 (무발표일)"}
 
     # 장중(16:00 ET 이전)이거나 미래 일정이 전혀 없을 때만 당일 이벤트 노출
     if not target_items:
@@ -2943,7 +3004,7 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
         has_actual = bool(it["actual"])
         prefix = f"[{it['dt'].strftime('%m/%d')}] " if is_tomorrow else ""
         market_reaction = detect_event_market_reaction(it["ts"], spy_5m_candles, ratio) if passed else None
-        eval_res = evaluate_econ_result(it["title_en"], it["actual"], it["forecast"], it["previous"], passed, elapsed_sec, market_reaction)
+        eval_res = evaluate_econ_result(it["title_en"], it["actual"], it["forecast"], it["previous"], passed, elapsed_sec, market_reaction, deadline=deadline)
 
         out_items.append({
             "title": f"{prefix}{it['title']}", "title_en": it["title_en"], "time": it["time"],
@@ -2953,13 +3014,15 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
         })
 
     # 옵션 만기일 (OpEx) — 날짜 계산만으로 판정, ForexFactory에 없음 (2026-11-16, James 요청).
-    # 대상일(오늘, 또는 16시 이후엔 내일)이 월 세 번째 금요일이면 항목 추가.
-    # 3·6·9·12월은 쿼드러플 위칭. ts는 당일 16:00 ET(마감)로 잡아 종일 '예정'으로 보인다.
+    # 대상일(오늘, 또는 마감 이후엔 내일)이 월 세 번째 금요일이면 항목 추가.
+    # 3·6·9·12월은 쿼드러플 위칭. ts는 그날 마감 시각으로 잡아 종일 '예정'으로 보인다.
     _target = tomorrow if is_tomorrow else today
     _opex = _opex_info(_target)
     if _opex:
         _kind, _is_quad = _opex
-        _close_ts = ET.localize(datetime(_target.year, _target.month, _target.day, 16, 0)).timestamp()
+        _close_min = _market_close_min(_target)
+        _close_ts = ET.localize(datetime(_target.year, _target.month, _target.day,
+                                         _close_min // 60, _close_min % 60)).timestamp()
         _prefix = f"[{_target.strftime('%m/%d')}] " if is_tomorrow else ""
         if _is_quad:
             _title = f"{_prefix}쿼드러플 위칭 (Quad Witching)"
@@ -2970,7 +3033,7 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
             _title_en = "Monthly Options Expiration"
             _sentence = "SPX·주식 월간 옵션 만기 — 마감 1시간 헤지 물량 주의, 지수 피닝 가능."
         out_items.append({
-            "title": _title, "title_en": _title_en, "time": "16:00 ET",
+            "title": _title, "title_en": _title_en, "time": f"{_close_min // 60:02d}:{_close_min % 60:02d} ET",
             "ts": _close_ts, "passed": (_close_ts <= now_ts), "has_actual": False,
             "impact": "High", "actual": None, "forecast": None, "previous": None,
             "eval_tag": None, "eval_tone": None, "eval_sentence": _sentence,
@@ -3793,6 +3856,11 @@ def fetch_schwab_chain(token, today_date):
                                     str(o.get("settlementType") or "").strip().upper() in ("P", "PM")
                                     or str(o.get("symbol") or "").strip().startswith("SPXW")):
                                 _has_pm = True
+                                break
+                        if _has_pm:
+                            break
+                    if _has_pm:
+                        break
         if t not in exps or not _has_pm:
             data_spxw = schwab_get(token, "/chains", {"symbol": "$SPXW", "contractType": "ALL", "strikeCount": 80, "includeUnderlyingQuote": "false", "fromDate": t, "toDate": t}, timeout=6)
             if isinstance(data_spxw, dict):
@@ -3805,7 +3873,9 @@ def fetch_schwab_chain(token, today_date):
     data = used_sym = exp = None
     got_response = False
     for _ in range(7):
-        if d.weekday() < 5:
+        # 주말·휴장일(예: 12/25 크리스마스)은 만기가 없으므로 /chains
+        # 호출 없이 건너뛴다 — 조기폐장 다음날이 휴장일이면 헛호출 2회 절약.
+        if d.weekday() < 5 and not _is_market_holiday(d):
             _data, _sym, ok = try_date(d)
             if isinstance(_data, dict):
                 got_response = True
@@ -4794,7 +4864,11 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
             logger.info("stale flip latched without alert: %s", f["at"])
     merged.sort(key=lambda f: f.get("at") or "")
     _REV_LATCH_MEM[sess_date] = list(merged)
-    if _dirty and KV_AVAILABLE and not _latch_kv_err:
+    # 장 마감 후 재실행은 표시 전용: 닫힌 봉 재평가로 rev 래치를 다시
+    # 쓰지 않는다 (알림 후보 차단과 같은 기준, 아래 _after_close와 동일).
+    _after_close_latch = (now_et.weekday() < 5 and not _is_market_holiday(now_et)
+                          and now_min0 >= _market_close_min(now_et))
+    if _dirty and KV_AVAILABLE and not _latch_kv_err and not _after_close_latch:
         kv_set(latch_key, json.dumps(merged), ex_seconds=36 * 3600)
     out["flips"] = merged
     out["new_flips"] = new_flips
@@ -5627,12 +5701,17 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
 
     r_key, c_key = normalize_tf(rsi_tf), normalize_tf(cvd_tf)
     spy_tf_set = {"1h", "15m", "5m", "1m", c_key}
+    # ES는 실제로 읽는 것만 제출한다: UI CVD(c_key) + 고정 10m.
+    # 10m은 야간 레벨(_compute_levels)과 방향/전환/쇼크 CVD(cvd_fixed)의
+    # 기준이라 UI TF와 무관하게 항상 있어야 한다 — 빠지면 TF를 10m 외로
+    # 바꿀 때 야간 고/저가 사라지고 전환 CVD 신호가 None으로 빠진다.
+    es_tf_set = {c_key, "10m"}
 
     ex = _MD_POOL  # 요청마다 풀을 만들지 않는다 (스레드 폭증 방지)
     _md_futures = []
     try:
         f_spy_all = {k: ex.submit(get_candles, token, "spy", k) for k in spy_tf_set}
-        f_es_all = {k: ex.submit(get_es_candles, token, k) for k in spy_tf_set}
+        f_es_all = {k: ex.submit(get_es_candles, token, k) for k in es_tf_set}
         f_spx_r = ex.submit(get_candles, token, "spx", r_key)
         f_gex = ex.submit(get_gex, token, spx_p, ratio_q, now_et, opt_width)
         f_cal = ex.submit(cached, "econ_events_data", 1800, fetch_global_econ_calendar)
