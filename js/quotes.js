@@ -384,12 +384,16 @@ function _shockSig(alert) {
 
 function renderShockAlert(alert) {
     const banner = $('shock-alert-banner');
-    if (!banner || !alert || !alert.active) {
+    if (!alert || !alert.active) {
         if (banner) banner.classList.add('hidden');
-        lastShockSig = null; // 쇼크가 꺼지면 다음 발생 때 다시 울린다
+        // 쇼크 해제 시 서명을 비운다 — alert_id가 날짜:타입:레벨:단계
+        // 형식이라, 같은 날 같은 방향·단계 쇼크가 회복 후 재발생하면
+        // 비우지 않는 한 두 번째 비프음이 울리지 않는다.
+        lastShockSig = null;
         _pendingBeep = false;
         return;
     }
+    if (!banner) return; // 배너 DOM이 없어도 서명은 유지 (30초마다 재울림 방지)
     // 새 쇼크 발생 시 소리 알림 (같은 쇼크 반복 재생 방지 + 최소 30초 간격)
     // 백엔드 alert_id(날짜:타입:레벨:단계)가 있으면 그걸 키로 쓴다 —
     // timestamp는 매 폴링 바뀌어 키로 쓰면 비프가 반복된다.
@@ -444,6 +448,11 @@ function renderStatus(data) {
         if (badge) badge.innerText = `Source: ${summary}${keep}`;
     }
     const status = data.schwab_status || '';
+    // 헤더 버전 배지는 백엔드가 내려주는 실제 배포 버전을 표시 (하드코딩 방지)
+    if (data.dashboard_version) {
+        const _vb = document.getElementById('dashboard-version');
+        if (_vb && _vb.innerText !== data.dashboard_version) _vb.innerText = data.dashboard_version;
+    }
     // "연결됨 (새로 갱신) (KV 저장 실패 — 재인증 필요할 수 있음)"도 경고로 표시한다
     window.__schwabOk = status.startsWith('연결됨') && !status.includes('KV 저장 실패') && !status.includes('실패');
     window.__schwabMsg = status;
