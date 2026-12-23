@@ -391,7 +391,9 @@ function renderShockAlert(alert) {
         return;
     }
     // 새 쇼크 발생 시 소리 알림 (같은 쇼크 반복 재생 방지 + 최소 30초 간격)
-    const sig = _shockSig(alert);
+    // 백엔드 alert_id(날짜:타입:레벨:단계)가 있으면 그걸 키로 쓴다 —
+    // timestamp는 매 폴링 바뀌어 키로 쓰면 비프가 반복된다.
+    const sig = alert.alert_id || _shockSig(alert);
     const now = Date.now();
     if (soundOn && sig !== lastShockSig && now - lastShockBeepAt >= 30000) {
         lastShockSig = sig;
