@@ -11,7 +11,7 @@ import secrets as secrets_lib
 import time
 import threading
 
-# DEPLOY_MARKER: dashboard-v6 2026-12-22 (캐시 락·single-flight·공유 스레드풀)
+# DEPLOY_MARKER: dashboard-v8 2026-12-23 (토큰 락 fast-path·사용자 파싱 캐시·주도주 장중 기준·조기폐장 알람 컷오프)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -148,28 +148,21 @@ def cached(key, ttl, fn, max_stale=None):
         max_stale = max(300.0, ttl * 10)
     now = time.time()
     spawn = False
+    stale_val = None
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
         if hit:
             age = now - hit[0]
             if age < ttl:
                 return hit[1]
-            if age < ttl * 3:
+            # SWR 유예 구간: max_stale을 넘긴 값은 다른 스레드가 갱신 중이어도
+            # 돌려주지 않고 동기 계산으로 넘어간다 (검사 일관성)
+            if age < ttl * 3 and age <= max_stale:
+                stale_val = hit[1]
                 if key not in _REFRESHING:
                     _REFRESHING.add(key)  # 확인+선점을 락 안에서 원자적으로
                     spawn = True
-                stale_val = hit[1]
-                if spawn:
-                    pass
-                else:
-                    return stale_val
-            else:
-                stale_val = None
-        else:
-            stale_val = None
-        if spawn:
-            pass
-        else:
+        if stale_val is None:
             entry = _INFLIGHT.get(key)
             if entry is None:
                 entry = {"event": threading.Event(), "val": None}
@@ -177,8 +170,9 @@ def cached(key, ttl, fn, max_stale=None):
                 leader = True
             else:
                 leader = False
-    if spawn:
-        _spawn_refresh(key, fn)
+    if stale_val is not None:
+        if spawn:
+            _spawn_refresh(key, fn)
         return stale_val
     if not leader:
         # 다른 스레드가 계산 중 — 결과를 기다려 공유한다 (재계산 폭주 방지)
@@ -197,13 +191,16 @@ def cached(key, ttl, fn, max_stale=None):
     except Exception:
         logger.exception("cache compute failed: %s", key)
         val = None
-    with _CACHE_LOCK:
-        if val is not None:
-            _CACHE[key] = (time.time(), val)
-        entry["val"] = val
-        _INFLIGHT.pop(key, None)
-        hit = _CACHE.get(key)
-    entry["event"].set()
+    finally:
+        # BaseException(SystemExit 등)에서도 대기자 해제 + _INFLIGHT 정리는
+        # 반드시 한다 — 안 그러면 이후 같은 키 요청이 전부 15초 대기 후 None
+        with _CACHE_LOCK:
+            if val is not None:
+                _CACHE[key] = (time.time(), val)
+            entry["val"] = val
+            _INFLIGHT.pop(key, None)
+            hit = _CACHE.get(key)
+        entry["event"].set()
     if val is not None:
         return val
     if hit and (time.time() - hit[0]) <= max_stale:
@@ -521,7 +518,8 @@ def _noise_track_settle(reversal, cvd, now_et, em_pt=None, dir_score=None):
             if not any(e.get("date") == today_str for e in fresh):
                 merged = [e for e in fresh if e.get("date") != today_str]
                 _age = _noise_seg_age_min(reversal, now_et)
-                _settle = today_min - max(0, (_age - hold)) if _age is not None else today_min
+                # settled 판정이 _age >= hold를 보장하므로 settle = 확립 시각 + hold
+                _settle = today_min - (_age - hold) if _age is not None else today_min
                 merged.append({
                     "date": today_str, "settle_min": int(_settle),
                     "dir": (reversal or {}).get("seg_dir"), "reversed": False,
@@ -627,7 +625,7 @@ def _is_market_holiday(d=None):
         d = datetime.now(ET).date()
     elif hasattr(d, "hour"):
         d = d.date()
-    return d in _market_holidays(d.year) or d in _market_holidays(d.year - 1)
+    return d in _market_holidays(d.year)
 
 
 def _market_close_min(d=None):
@@ -734,15 +732,23 @@ def _tg_chat_ids():
     return out
 
 
+def _tg_after_close(now_et):
+    """그날 정규장 마감(일반 16:00, 조기폐장 13:00) 이후인지.
+    James 지시 원문은 "4시가 넘으면 알람을 보내지 않게"였고, 의도는
+    장 마감 후 알람 차단이므로 조기폐장일에는 13:00부터 차단한다."""
+    return (now_et.hour * 60 + now_et.minute) >= _market_close_min(now_et)
+
+
 def _tg_send(token, chat_ids, msg, timeout=4):
     """HTML 발송. 반환: [{chat_id, ok, error?}] — error에는 예외 타입명만
     담아 봇 토큰이 응답에 새지 않게 한다 (감사 S5).
-    16:00 ET 이후에는 어떤 알람도 보내지 않는다 (2026-12-22 James 지시).
+    정규장 마감(16:00, 조기폐장일 13:00) ET 이후에는 어떤 알람도
+    보내지 않는다 (2026-12-22 James 지시).
     평문 재시도는 HTML 파싱 거부(4xx)일 때만 — 타임아웃/연결 오류는 이미
     배달됐을 수 있어 재시도하면 중복 발송이 된다 (감사 사소 4).
     전체 데드라인 8초 (감사 S7)."""
     chat_ids = list(dict.fromkeys(chat_ids))
-    if datetime.now(ET).hour >= 16:
+    if _tg_after_close(datetime.now(ET)):
         return [{"chat_id": cid, "ok": False, "error": "after_hours"} for cid in chat_ids]
     plain = html_lib.unescape(re_lib.sub(r"</?pre>", "", msg))
     deadline = time.time() + 8.0
@@ -799,7 +805,7 @@ def _tg_claim_send(claim_key, claim_ttl, msg, mem_guard, mem_key):
     oks = [r["ok"] for r in results]
     if not any(oks):
         # 전부 실패: 선점 해제 후 재시도 가능하게 (after_hours는 재시도 무의미하나
-        # 해제해도 16:00 게이트가 다시 막으므로 안전)
+        # 해제해도 마감 게이트가 다시 막으므로 안전)
         mem_guard.pop(mem_key, None)
         if claimed:
             kv_release(claim_key, claim_val)
@@ -837,7 +843,9 @@ def send_telegram_shock_alert(shock_alert, spx_price):
     # wall 래치: 임박(pre)과 붕괴(break)를 분리 — 임박 경보가 붕괴 경보를
     # 막지 않는다 (감사 A4). 같은 단계+wall은 1회만, 15pt 벗어나면 재무장.
     wall = _parse_wall_alert(shock_alert)
-    is_pre = any("임박" in (d or "") for d in shock_alert.get("details", []) or [])
+    _stage_field = shock_alert.get("wall_stage")
+    is_pre = (_stage_field == "pre") if _stage_field else any(
+        "임박" in (d or "") for d in shock_alert.get("details", []) or [])
     wall_key = None
     if wall:
         w_side, w_level = wall
@@ -1084,6 +1092,9 @@ def compute_ma_stage(spy_1m_bars, now_et):
     return {
         "close": last, "sma": sma, "side": side,
         "stage_up": sum(1 for s in side.values() if s == "above"),
+        # 선이 부족하면(장 초반 200봉 미달 등) 단계 상한이 lines_available이라
+        # "2단계"의 의미가 시간대마다 달라진다 — 표시에서 분모를 같이 보여준다
+        "stage_max": len(sma),
         "lines_available": len(sma),
         "alignment": alignment, "bars": len(bars), "stale": stale,
         "bar_time": datetime.fromtimestamp(bars[-1]["t"], ET).strftime("%H:%M"),
@@ -1103,13 +1114,21 @@ def check_ma_cross(spy_1m_bars, now_et):
     today = now_et.strftime("%Y-%m-%d")
     kv_key = f"ma-state:{today}"
     state = {}
+    kv_unknown = False  # KV 일시 오류로 저장 상태를 모르는 경우
     if KV_AVAILABLE:
         raw = kv_get(kv_key)
-        if raw and raw is not KV_ERROR:
+        if raw is KV_ERROR:
+            # 저장 상태를 모르는데 현재 상태로 덮어쓰면 그 사이 돌파가 영원히
+            # 사라진다. 이번 폴링은 KV에 쓰지 않고 메모리 상태로만 판정해,
+            # 다음 폴링에서 옛 저장 상태와 비교해 돌파를 잡는다.
+            kv_unknown = True
+            logger.warning("ma-state kv error - keeping stored state, memory only this poll")
+        elif raw:
             try:
                 state = {int(k): v for k, v in json.loads(raw).items()}
             except Exception:
-                logger.exception("ma-state parse failed")
+                # 손상된 값은 자가 복구(덮어쓰기)가 맞다 — 안 그러면 매 폴링 실패
+                logger.exception("ma-state parse failed - reinitializing")
                 state = {}
     if not state:
         state = dict(_MA_STATE_MEM.get(today) or {})
@@ -1131,7 +1150,7 @@ def check_ma_cross(spy_1m_bars, now_et):
             changed = True
     if changed:
         _MA_STATE_MEM[today] = dict(state)
-        if KV_AVAILABLE:
+        if KV_AVAILABLE and not kv_unknown:
             kv_set(kv_key, json.dumps(state), ex_seconds=36 * 3600)
     return ma, events
 
@@ -1180,7 +1199,9 @@ def send_telegram_ma_alert(events, ma, spx_price, now_et, ratio=None):
         lvl = ma["sma"].get(n)
         lvl_txt = f"{lvl * ratio:,.0f}" if (lvl and ratio) else (f"{lvl:.2f}" if lvl else "-")
         rows.append((f"{n}선", f"{'상향 돌파' if d == 'up' else '하향 이탈'} (선 {lvl_txt})"))
-    rows.append(("단계", f"{ma['stage_up']}단계" + (f" · {ma['alignment']}" if ma.get("alignment") else "")))
+    _stage_txt = (f"{ma['stage_up']}단계" if ma.get("lines_available", 3) >= 3
+                  else f"{ma['stage_up']}/{ma.get('lines_available')}단계 (선 부족)")
+    rows.append(("단계", _stage_txt + (f" · {ma['alignment']}" if ma.get("alignment") else "")))
     rows.append(("SPX", f"{spx_price:,.2f}" if spx_price else "N/A"))
     msg = _tg_msg(title, rows)
     results = _tg_send(token, chat_ids, msg)
@@ -1201,6 +1222,9 @@ def send_telegram_ma_alert(events, ma, spx_price, now_et, ratio=None):
 # ─────────────────────────────────────────────────────────────
 _TOKEN_REFRESH_FAIL_UNTIL = 0.0
 _TOKEN_REFRESH_FAIL_COUNT = 0
+# 토큰 갱신 single-flight: 회전되는 refresh 토큰을 동시 요청이 중복 사용하면
+# 한쪽이 실패해 백오프에 걸린다. 갱신 전체를 락으로 직렬화한다.
+_TOKEN_LOCK = threading.RLock()
 
 
 def _env_refresh_hash():
@@ -1208,7 +1232,72 @@ def _env_refresh_hash():
     return hashlib.sha256(env_tok.encode()).hexdigest()[:16] if env_tok else ""
 
 
+def _token_fast_path(force_refresh, now):
+    """락 없이 유효한 캐시 토큰 반환. dict 읽기는 원자적이라 경합 시
+    최악의 경우 옛 값을 보고 락 경로에서 재확인하는 것으로 끝난다."""
+    val = _TOKEN["value"]
+    if not val:
+        return None
+    if not force_refresh and now < _TOKEN["exp"]:
+        return val, "연결됨 (캐시)"
+    # 동시 force_refresh 중복 방지: 방금(10초 내) 갱신한 토큰 재사용.
+    # 401로 폐기된 경우(value=None)는 타지 않으므로 강제 갱신은 실행된다.
+    if force_refresh and now - _TOKEN.get("refreshed_at", 0.0) < 10.0:
+        return val, "연결됨 (캐시)"
+    return None
+
+
 def get_schwab_token(force_refresh=False):
+    """유효한 캐시 토큰은 락 없이 반환하고, 갱신만 single-flight로 직렬화한다.
+    갱신 리더가 네트워크(KV 조회·POST·KV 저장)로 오래 걸려도 대기 스레드는
+    최대 8초만 막힌다 — 그 안에 못 받으면 기존 토큰(exp에 120초 여유 포함)이
+    있으면 그걸 쓰고, 없으면 실패로 반환해 요청 전체가 늘어지지 않게 한다.
+    회전 refresh 토큰 중복 사용 방지는 리더 직렬화로 그대로 유지된다."""
+    hit = _token_fast_path(force_refresh, time.time())
+    if hit:
+        return hit
+    # KV 공유 캐시 조회는 락 밖에서 (콜드 스타트/만료 시에만, 읽기 전용이라
+    # 동시 조회가 겹쳐도 무해). 다른 인스턴스가 갱신해 둔 토큰이면 재사용.
+    if not force_refresh and KV_AVAILABLE:
+        now = time.time()
+        kv_exp = num(kv_get(KV_KEY_ACCESS_EXP))
+        if kv_exp and now < kv_exp - 30 and kv_exp - 30 > _TOKEN["exp"]:
+            kv_access = kv_get(KV_KEY_ACCESS)
+            if kv_access and kv_access is not KV_ERROR:
+                if _TOKEN_LOCK.acquire(timeout=1):
+                    try:
+                        if kv_exp - 30 > _TOKEN["exp"]:
+                            _TOKEN["value"] = kv_access
+                            _TOKEN["exp"] = kv_exp - 30
+                    finally:
+                        _TOKEN_LOCK.release()
+                return kv_access, "연결됨 (공유 캐시)"
+    if not _TOKEN_LOCK.acquire(timeout=8):
+        val = _TOKEN["value"]
+        if val:
+            return val, "연결됨 (캐시·갱신 대기 초과)"
+        return None, "Schwab 토큰 갱신 대기 초과"
+    pending_saves = []
+    try:
+        token, msg = _get_schwab_token_locked(force_refresh, pending_saves)
+    finally:
+        _TOKEN_LOCK.release()
+    # 중요하지 않은 KV 저장(액세스 토큰 공유 캐시 등)은 락 밖에서 수행해
+    # 대기 스레드를 붙잡지 않는다. 회전 refresh 토큰 저장은 락 안에서 끝난다.
+    if pending_saves:
+        oks = []
+        for item in pending_saves:
+            if item[0] == "__result__":
+                oks.append(item[1])
+            else:
+                oks.append(kv_set(item[0], item[1], ex_seconds=item[2]))
+        if not all(oks):
+            msg += " (KV 저장 실패 — 재인증 필요할 수 있음)"
+            logger.error("schwab token KV save failed oks=%s", oks)
+    return token, msg
+
+
+def _get_schwab_token_locked(force_refresh=False, pending_saves=None):
     """Schwab 액세스 토큰. 갱신 실패 시 백오프(감사 S3), 회전된 refresh 토큰
     저장 실패를 표면화하고, 환경변수 refresh 토큰이 바뀌면 KV 옛 값보다
     우선한다(해시 비교)."""
@@ -1216,20 +1305,16 @@ def get_schwab_token(force_refresh=False):
     now = time.time()
     if not force_refresh and _TOKEN["value"] and now < _TOKEN["exp"]:
         return _TOKEN["value"], "연결됨 (캐시)"
+    # 동시 force_refresh 중복 방지: 방금(10초 내) 갱신한 토큰이 살아 있으면
+    # 회전 토큰을 또 쓰지 않고 재사용한다. 401로 폐기된 경우(value=None)는
+    # 이 분기를 타지 않으므로 강제 갱신이 그대로 실행된다.
+    if force_refresh and _TOKEN["value"] and now - _TOKEN.get("refreshed_at", 0.0) < 10.0:
+        return _TOKEN["value"], "연결됨 (캐시)"
 
     app_key = os.environ.get("SCHWAB_APP_KEY")
     app_secret = os.environ.get("SCHWAB_SECRET")
     if not app_key:
         return None, "Schwab 환경변수 없음 (SCHWAB_APP_KEY)"
-
-    if not force_refresh:
-        kv_exp = num(kv_get(KV_KEY_ACCESS_EXP))
-        if kv_exp and now < kv_exp - 30:
-            kv_access = kv_get(KV_KEY_ACCESS)
-            if kv_access and kv_access is not KV_ERROR:
-                _TOKEN["value"] = kv_access
-                _TOKEN["exp"] = kv_exp - 30
-                return kv_access, "연결됨 (공유 캐시)"
 
     if now < _TOKEN_REFRESH_FAIL_UNTIL and not force_refresh:
         return None, "Schwab 토큰 갱신 실패 (백오프 중)"
@@ -1240,7 +1325,7 @@ def get_schwab_token(force_refresh=False):
         kv_refresh = None
     # 환경변수 토큰이 KV 기록 시점과 달라졌으면 환경변수가 더 새것으로 본다
     env_hash = _env_refresh_hash()
-    stored_hash = kv_get("schwab:refresh_env_hash") if KV_AVAILABLE else None
+    stored_hash = kv_get("schwab:refresh_env_hash") if (KV_AVAILABLE and env_refresh) else None
     if env_refresh and stored_hash and stored_hash is not KV_ERROR and stored_hash != env_hash:
         refresh_token = env_refresh
     else:
@@ -1263,20 +1348,28 @@ def get_schwab_token(force_refresh=False):
             ttl = int(num(body.get("expires_in")) or 1800)
             _TOKEN["value"] = access_token
             _TOKEN["exp"] = now + max(60, ttl - 120)
+            _TOKEN["refreshed_at"] = now
             _TOKEN_REFRESH_FAIL_COUNT = 0
             _TOKEN_REFRESH_FAIL_UNTIL = 0.0
             save_warn = ""
             if KV_AVAILABLE:
-                ok1 = kv_set(KV_KEY_ACCESS, access_token, ex_seconds=ttl)
-                ok2 = kv_set(KV_KEY_ACCESS_EXP, str(now + ttl), ex_seconds=ttl)
+                # 회전된 refresh 토큰 저장은 락 안에서 먼저 끝낸다 — 다른
+                # 갱신이 옛 토큰을 다시 쓰는 일을 막는 핵심 저장이다.
                 ok3 = True
                 if new_refresh:
                     ok3 = kv_set(KV_KEY_REFRESH, new_refresh, ex_seconds=REFRESH_TOKEN_TTL)
+                saves = [(KV_KEY_ACCESS, access_token, ttl),
+                         (KV_KEY_ACCESS_EXP, str(now + ttl), ttl)]
                 if env_hash:
-                    kv_set("schwab:refresh_env_hash", env_hash, ex_seconds=REFRESH_TOKEN_TTL)
-                if not (ok1 and ok2 and ok3):
-                    save_warn = " (KV 저장 실패 — 재인증 필요할 수 있음)"
-                    logger.error("schwab token KV save failed ok=%s/%s/%s", ok1, ok2, ok3)
+                    saves.append(("schwab:refresh_env_hash", env_hash, REFRESH_TOKEN_TTL))
+                if pending_saves is not None:
+                    pending_saves.append(("__result__", ok3))
+                    pending_saves.extend(saves)
+                else:
+                    oks = [ok3] + [kv_set(k, v, ex_seconds=ex) for k, v, ex in saves]
+                    if not all(oks):
+                        save_warn = " (KV 저장 실패 — 재인증 필요할 수 있음)"
+                        logger.error("schwab token KV save failed oks=%s", oks)
             return access_token, "연결됨 (새로 갱신)" + save_warn
         logger.error("schwab token refresh failed: HTTP %s", res.status_code)
     except Exception:
@@ -1289,6 +1382,7 @@ def get_schwab_token(force_refresh=False):
 
 _SCHWAB_429_UNTIL = 0.0
 _SCHWAB_429_COUNT = 0
+_SCHWAB_429_LOCK = threading.Lock()
 
 
 def schwab_get(token, path, params=None, timeout=4, _retried=False):
@@ -1297,8 +1391,9 @@ def schwab_get(token, path, params=None, timeout=4, _retried=False):
     if not token:
         return None
     now = time.time()
-    if now < _SCHWAB_429_UNTIL:
-        return None
+    with _SCHWAB_429_LOCK:
+        if now < _SCHWAB_429_UNTIL:
+            return None
     try:
         r = requests.get(
             f"{SCHWAB_BASE_URL}{path}",
@@ -1307,13 +1402,21 @@ def schwab_get(token, path, params=None, timeout=4, _retried=False):
             timeout=timeout,
         )
         if r.status_code == 200:
-            _SCHWAB_429_COUNT = 0
+            with _SCHWAB_429_LOCK:
+                _SCHWAB_429_COUNT = 0
             return r.json()
         if r.status_code == 401 and not _retried:
             logger.warning("schwab 401 on %s - invalidating token and refreshing once", path)
-            _TOKEN["value"] = None
-            _TOKEN["exp"] = 0.0
-            if KV_AVAILABLE:
+            invalidated = False
+            with _TOKEN_LOCK:
+                # 그 사이 다른 스레드가 이미 새 토큰으로 바꿨으면 지우지 않는다
+                if _TOKEN["value"] == token:
+                    _TOKEN["value"] = None
+                    _TOKEN["exp"] = 0.0
+                    invalidated = True
+            # KV 공유 캐시도 실제로 폐기한 경우에만 지운다 — 다른 스레드/
+            # 인스턴스가 이미 새 토큰을 저장했으면 그걸 지워버리는 경합 방지.
+            if invalidated and KV_AVAILABLE:
                 kv_cmd("DEL", KV_KEY_ACCESS)
                 kv_cmd("DEL", KV_KEY_ACCESS_EXP)
             new_token, _msg = get_schwab_token(force_refresh=True)
@@ -1321,9 +1424,10 @@ def schwab_get(token, path, params=None, timeout=4, _retried=False):
                 return schwab_get(new_token, path, params, timeout, _retried=True)
             return None
         if r.status_code == 429:
-            _SCHWAB_429_COUNT += 1
-            backoff = min(60.0, 5.0 * (2 ** (_SCHWAB_429_COUNT - 1)))
-            _SCHWAB_429_UNTIL = now + backoff
+            with _SCHWAB_429_LOCK:
+                _SCHWAB_429_COUNT += 1
+                backoff = min(60.0, 5.0 * (2 ** (_SCHWAB_429_COUNT - 1)))
+                _SCHWAB_429_UNTIL = now + backoff
             logger.warning("schwab 429 on %s - backing off %.0fs", path, backoff)
         else:
             logger.warning("schwab GET %s -> HTTP %s", path, r.status_code)
@@ -1921,7 +2025,13 @@ def _dedupe_econ_events(events):
     return deduped
 
 
+_ECON_NEG_CACHE = {}  # {countries tuple: 실패 시각+60} — 장애 시 요청마다 5초 블로킹 방지
+
+
 def fetch_global_econ_calendar(countries=("USD",)):
+    _neg_key = tuple(countries)
+    if time.time() < _ECON_NEG_CACHE.get(_neg_key, 0.0):
+        return None
     now_sec = int(time.time())
     url = f"https://nfs.faireconomy.media/ff_calendar_thisweek.json?_={now_sec}"
     req_headers = {
@@ -1933,6 +2043,7 @@ def fetch_global_econ_calendar(countries=("USD",)):
     try:
         r = requests.get(url, headers=req_headers, timeout=5.0)
         if r.status_code != 200:
+            _ECON_NEG_CACHE[_neg_key] = time.time() + 60.0
             return None
         data = r.json()
         parsed = []
@@ -1972,8 +2083,10 @@ def fetch_global_econ_calendar(countries=("USD",)):
                 "forecast": (it.get("forecast") or "").strip(), "previous": (it.get("previous") or "").strip(),
                 "actual": (it.get("actual") or "").strip()
             })
+        _ECON_NEG_CACHE.pop(_neg_key, None)
         return _dedupe_econ_events(parsed)
     except Exception:
+        _ECON_NEG_CACHE[_neg_key] = time.time() + 60.0
         return None
 
 
@@ -2072,7 +2185,11 @@ def _build_overnight(now_et, es_price):
     all_leaders = []
     try:
         with ThreadPoolExecutor(max_workers=10) as ex:
-            lfuts = {sym: ex.submit(cached, f"yahoo_leader:pre:{sym}", 120, lambda s=sym: _yahoo_leader(s, premarket=True))
+            # 09:30 이후에는 장전 기준(regularMarketPrice=현재가)이 등락을
+            # ~0%로 만들어 주도주 표시가 죽으므로 정규장 기준으로 전환한다.
+            _pre = (now_et.hour * 60 + now_et.minute) < 570
+            lfuts = {sym: ex.submit(cached, f"yahoo_leader:{'pre' if _pre else 'rth'}:{sym}", 120,
+                                    lambda s=sym, p=_pre: _yahoo_leader(s, premarket=p))
                      for sym, _n in LEADER_SYMBOLS}
             for sym, name in LEADER_SYMBOLS:
                 try:
@@ -2343,7 +2460,10 @@ def _yahoo_leader(sym, premarket=False):
                              headers=HEADERS, timeout=4)
             res = ((r.json().get("chart", {}).get("result") or [{}])[0] or {})
             meta = res.get("meta") or {}
-            ref = num(meta.get("regularMarketPrice"))  # 장전 중에는 어제 종가
+            # 기준가는 전일 종가 우선. regularMarketPrice는 장전 중에만 어제
+            # 종가이고 개장 후에는 현재가라 등락이 ~0%로 죽는다.
+            ref = num(meta.get("previousClose") or meta.get("chartPreviousClose")
+                      or meta.get("regularMarketPrice"))
             closes = [c for c in (((res.get("indicators", {}) or {}).get("quote") or [{}])[0] or {}).get("close") or []
                       if c is not None]
             if not closes or ref is None or ref == 0:
@@ -4233,6 +4353,9 @@ def detect_market_shock(spx_p, spy_5m_candles, ratio, gex, cvd, vix_active, now_
         "title": title,
         "elapsed_text": elapsed_text or now_et.strftime("%H:%M ET"),
         "details": reasons,
+        # wall 래치 단계는 문구("임박")가 아닌 명시 필드로 전달 — 문구 변경에
+        # 래치 키가 조용히 깨지지 않게 한다
+        "wall_stage": "pre" if is_pre_alert else "break",
         "timestamp": now_et.strftime("%H:%M:%S ET"),
     }
 
@@ -4519,7 +4642,8 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
         out["seg_dir"] = "up" if seg["dir"] > 0 else "down"
         out["seg_from"] = _hm(seg["from_min"])
         _ei = seg.get("established_i")
-        out["seg_established_at"] = _hm(bars5[_ei]["m"]) if _ei is not None and _ei < len(bars5) else out["seg_from"]
+        # 확립 봉의 마감 시각(+5) — flip at 등 다른 곳과 일관 (시작 분이면 5분 이름)
+        out["seg_established_at"] = _hm(bars5[_ei]["m"] + 5) if _ei is not None and _ei < len(bars5) else out["seg_from"]
         out["seg_change"] = round(seg["ext"] - seg["start_px"], 1)
         out["defense"] = round(seg["defense"], 1) if seg["defense"] is not None else None
         sig = _pillars(last_i, seg)
@@ -4779,7 +4903,9 @@ def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data, ma_
             _parts.append("·".join(str(n) for n in _below) + "선 아래")
         if _near:
             _parts.append("·".join(str(n) for n in _near) + "선 근처")
-        _txt = (f"{ma_stage['stage_up']}단계"
+        _stage_label = (f"{ma_stage['stage_up']}단계" if ma_stage.get("lines_available", 3) >= 3
+                        else f"{ma_stage['stage_up']}/{ma_stage.get('lines_available')}단계 (선 부족)")
+        _txt = (_stage_label
                 + (f" {ma_stage['alignment']}" if ma_stage.get("alignment") else "")
                 + " — " + ", ".join(_parts))
         _lvl200 = (ma_stage.get("sma_spx") or {}).get(200)
@@ -5017,14 +5143,32 @@ def _get_iv_rank(vix_q, now_et):
 #  - 기기 바인딩: 같은 계정의 다른 device_id 로그인은 403 차단
 #  - 관리자(/api/admin/unbind): 기기 바인딩 해제 + 해당 사용자 토큰 전부 무효화
 # ─────────────────────────────────────────────────────────────
+_USERS_CACHE = {"raw": None, "result": None}
+
+
 def _dashboard_users():
-    """DASHBOARD_USERS 파싱 → (users_dict, error_detail).
-    모바일 키보드 입력 대비: BOM·제로폭 문자 제거, 스마트 따옴표→일반,
-    후행 쉼표 제거, 작은따옴표 JSON도 허용."""
-    raw = os.environ.get("DASHBOARD_USERS", "") or ""
+    """DASHBOARD_USERS 파싱 → (users_dict, error_detail). 환경변수는 프로세스
+    수명 동안 불변이라 원문 문자열 기준으로 캐싱하고, 값이 바뀌면 재파싱한다.
+    매 폴링(_presence_payload)마다 정규식+json.loads를 돌리지 않기 위함."""
+    raw_env = os.environ.get("DASHBOARD_USERS", "") or ""
+    cached_result = _USERS_CACHE["result"]
+    if cached_result is not None and _USERS_CACHE["raw"] == raw_env:
+        return dict(cached_result[0]), cached_result[1]
+    result = _parse_dashboard_users(raw_env)
+    _USERS_CACHE["raw"] = raw_env
+    _USERS_CACHE["result"] = result
+    return dict(result[0]), result[1]
+
+
+def _parse_dashboard_users(raw):
+    """모바일 키보드 입력 대비: BOM·제로폭 문자 제거, 스마트 따옴표→일반,
+    후행 쉼표 제거, 작은따옴표 JSON도 허용.
+    NBSP(\u00a0)는 JSON 공백이 아니라 토큰 사이에 있으면 파싱을 깨므로
+    제거한다. 일반 공백은 JSON이 허용하고 비밀번호에 포함될 수 있어
+    지우지 않는다 (의도된 동작)."""
     diag = ""
-    raw = raw.strip().lstrip("﻿").replace(" ", "").replace("​", "").replace("﻿", "")
-    raw = raw.replace(""", '"').replace(""", '"').replace("'", "'").replace("'", "'")
+    raw = raw.strip().lstrip("\ufeff").replace("\u00a0", "").replace("\u200b", "").replace("\ufeff", "")
+    raw = raw.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
     if not raw:
         return {}, "값이 비어있음 (환경변수 추가 후 재배포 필요)" + diag
     raw = re_lib.sub(r",\s*([}\]])", r"\1", raw)
@@ -5687,6 +5831,7 @@ def schwab_callback(request: Request, code: Optional[str] = None, state: Optiona
         saved = bool(ok1 and ok2 and ok3)
     _TOKEN["value"] = access_token
     _TOKEN["exp"] = now + max(60, ttl - 120)
+    _TOKEN["refreshed_at"] = now
     if not saved:
         logger.error("schwab callback token save failed (KV unavailable or write error)")
         return HTMLResponse(
