@@ -2,27 +2,63 @@
 // 0DTE 대시보드 서버 인증 모듈 (v2)
 //  - 비밀번호는 서버(Vercel 환경변수 DASHBOARD_USERS)에만 존재, JS에 평문 없음
 //  - 1인 1비밀번호 + 1비밀번호 1기기 바인딩 (서버가 강제)
-//  - 로그인 성공 시 토큰을 sessionStorage에 보관, 매 API 호출에 Bearer 첨부
+//  - 로그인 성공 시 토큰은 모듈 클로저 변수 + sessionStorage에만 보관 (감사 S4:
+//    localStorage/window 전역 보관 제거 — 브라우저 종료 시 토큰 소멸, 전역 노출 없음.
+//    httpOnly 쿠키 전환은 백엔드 인증 구조 변경이 필요해 프론트만으로는 불가)
+//  - 모든 인증 fetch에 AbortController 타임아웃 + in-flight 가드 (감사 S7)
 // ─────────────────────────────────────────────────────────────
 const AUTH_TOKEN_KEY = "0dte_auth_token_v2";
 const AUTH_USER_KEY = "0dte_auth_user_v2";
 const DEVICE_ID_KEY = "0dte_device_id";
 // AUTH_DISABLED: true면 잠금화면 없이 바로 진입 (임시 테스트용)
 const AUTH_DISABLED = false;
+let _authToken = null;        // 클로저 보관 (window 전역에 올리지 않음)
+let _loginInFlight = false;
+let _logoutInFlight = false;
 
 function getDeviceId() {
     let id = null;
     try { id = localStorage.getItem(DEVICE_ID_KEY); } catch (e) {}
     if (!id) {
-        id = (crypto.randomUUID ? crypto.randomUUID() : "dev-" + Date.now() + "-" + Math.random().toString(36).slice(2));
+        if (crypto.randomUUID) {
+            id = crypto.randomUUID();
+        } else if (crypto.getRandomValues) {
+            const buf = new Uint8Array(16);
+            crypto.getRandomValues(buf);
+            id = "dev-" + Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+        } else {
+            id = "dev-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+        }
         try { localStorage.setItem(DEVICE_ID_KEY, id); } catch (e) {}
     }
     return id;
 }
 
 function authHeaders() {
-    const t = window.__AUTH_TOKEN__ || null;
-    return t ? { "Authorization": "Bearer " + t } : {};
+    return _authToken ? { "Authorization": "Bearer " + _authToken } : {};
+}
+
+function _clearStoredToken() {
+    _authToken = null;
+    try { sessionStorage.removeItem(AUTH_TOKEN_KEY); } catch (e) {}
+    try { sessionStorage.removeItem(AUTH_USER_KEY); } catch (e) {}
+    // 구버전 localStorage 토큰도 함께 제거 (마이그레이션 잔재 정리)
+    try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch (e) {}
+    try { localStorage.removeItem(AUTH_USER_KEY); } catch (e) {}
+}
+
+function _storeToken(token, user) {
+    _authToken = token;
+    try {
+        sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+        if (user) sessionStorage.setItem(AUTH_USER_KEY, user);
+    } catch (e) {}
+    try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch (e) {}
+    try { localStorage.removeItem(AUTH_USER_KEY); } catch (e) {}
+}
+
+function _isPlausibleToken(t) {
+    return typeof t === "string" && t.length >= 8 && t.length <= 512 && !/\s/.test(t);
 }
 
 function showAuthOverlay(msg) {
@@ -31,8 +67,9 @@ function showAuthOverlay(msg) {
     if (err && msg) { err.innerText = msg; err.classList.remove("hidden"); }
     if (overlay) overlay.classList.remove("hidden");
     window.__AUTH_VERIFIED__ = false;
-    window.__AUTH_TOKEN__ = null;
-    try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch (e) {}
+    _clearStoredToken();
+    const pwEl = document.getElementById("auth-input");
+    if (pwEl) pwEl.value = "";
 }
 
 function hideAuthOverlay() {
@@ -50,14 +87,19 @@ async function checkAuth() {
     }
     let token = null;
     try {
-        token = localStorage.getItem(AUTH_TOKEN_KEY);
-        if (!token) { // 구버전 sessionStorage에서 마이그레이션
-            token = sessionStorage.getItem(AUTH_TOKEN_KEY);
-            if (token) { localStorage.setItem(AUTH_TOKEN_KEY, token); sessionStorage.removeItem(AUTH_TOKEN_KEY); }
+        token = sessionStorage.getItem(AUTH_TOKEN_KEY);
+        if (!token) { // 구버전 localStorage 토큰은 1회만 sessionStorage로 옮기고 원본 삭제
+            token = localStorage.getItem(AUTH_TOKEN_KEY);
+            if (token) {
+                sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+                localStorage.removeItem(AUTH_TOKEN_KEY);
+                localStorage.removeItem(AUTH_USER_KEY);
+            }
         }
     } catch (e) {}
+    if (token && !_isPlausibleToken(token)) { _clearStoredToken(); token = null; }
     if (token) {
-        window.__AUTH_TOKEN__ = token;
+        _authToken = token;
         hideAuthOverlay();
         if (typeof window.startAppPolling === "function") window.startAppPolling();
         return;
@@ -69,21 +111,27 @@ async function checkAuth() {
 
 // 로그아웃: 서버 바인딩 해제 + 로컬 토큰 삭제 → 잠금화면
 async function doLogout() {
+    if (_logoutInFlight) return;
+    _logoutInFlight = true;
     const apiBase = (typeof API_URL !== "undefined" && API_URL)
         ? API_URL.replace(/\/api\/market-data.*$/, "")
         : "";
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
     try {
         await fetch(apiBase + "/api/logout", {
             method: "POST",
             headers: { "Content-Type": "application/json", ...authHeaders() },
+            signal: ctrl.signal,
         });
-    } catch (e) {}
-    window.__AUTH_TOKEN__ = null;
+    } catch (e) {
+        // 서버 해제 실패/타임아웃이어도 로컬 토큰은 반드시 지운다
+    } finally {
+        clearTimeout(timer);
+        _logoutInFlight = false;
+    }
     window.__AUTH_VERIFIED__ = false;
-    try {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
-        localStorage.removeItem(AUTH_USER_KEY);
-    } catch (e) {}
+    _clearStoredToken();
     showAuthOverlay();
 }
 
@@ -101,9 +149,16 @@ async function handleAuthSubmit(e) {
     const btn = document.querySelector("#auth-form button[type=submit]");
     if (!userEl || !input) return;
 
+    if (_loginInFlight) return; // 중복 제출 방지
     const user = userEl.value.trim();
     const pw = input.value;
     if (!user || !pw) return;
+    if (user.length > 128 || pw.length > 512) {
+        if (err) { err.innerText = "입력 길이가 너무 깁니다."; err.classList.remove("hidden"); }
+        input.value = "";
+        return;
+    }
+    _loginInFlight = true;
 
     if (err) { err.classList.add("hidden"); }
     if (btn) { btn.disabled = true; btn.innerText = "확인 중..."; }
@@ -111,11 +166,16 @@ async function handleAuthSubmit(e) {
         const apiBase = (typeof API_URL !== "undefined" && API_URL)
             ? API_URL.replace(/\/api\/market-data.*$/, "")
             : "";
-        const doLoginFetch = (force) => fetch(apiBase + "/api/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ user: user, password: pw, device_id: getDeviceId(), force: !!force }),
-        });
+        const doLoginFetch = (force) => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 15000);
+            return fetch(apiBase + "/api/login", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ user: user, password: pw, device_id: getDeviceId(), force: !!force }),
+                signal: ctrl.signal,
+            }).finally(() => clearTimeout(timer));
+        };
         let res = await doLoginFetch(false);
         let data = await res.json().catch(() => ({}));
         // 기기 전환 확인
@@ -127,16 +187,12 @@ async function handleAuthSubmit(e) {
             } else {
                 if (err) { err.innerText = "취소되었습니다."; err.classList.remove("hidden"); }
                 input.value = "";
-                if (btn) { btn.disabled = false; btn.innerHTML = "대시보드 잠금 해제"; }
+                if (btn) { btn.disabled = false; btn.textContent = "대시보드 잠금 해제"; }
                 return;
             }
         }
-        if (res.ok && data.ok && data.token) {
-            window.__AUTH_TOKEN__ = data.token;
-            try {
-                localStorage.setItem(AUTH_TOKEN_KEY, data.token);
-                localStorage.setItem(AUTH_USER_KEY, data.user || user);
-            } catch (e) {}
+        if (res.ok && data.ok && _isPlausibleToken(data.token)) {
+            _storeToken(data.token, data.user || user);
             input.value = "";
             hideAuthOverlay();
             if (typeof window.startAppPolling === "function") {
@@ -151,18 +207,23 @@ async function handleAuthSubmit(e) {
             input.focus();
         }
     } catch (e) {
-        if (err) { err.innerText = "서버 연결 실패"; err.classList.remove("hidden"); }
+        const msg = (e && e.name === "AbortError") ? "서버 응답 시간 초과 — 다시 시도하세요." : "서버 연결 실패";
+        if (err) { err.innerText = msg; err.classList.remove("hidden"); }
+        input.value = "";
     } finally {
-        if (btn) { btn.disabled = false; btn.innerHTML = "대시보드 잠금 해제"; }
+        _loginInFlight = false;
+        if (btn) { btn.disabled = false; btn.textContent = "대시보드 잠금 해제"; }
     }
 }
 
-// 로그아웃 (수동)
+// 로그아웃 (수동) — 화면만 잠그지 않고 서버 바인딩 해제까지 수행
 function handleLogout() {
-    showAuthOverlay();
+    return doLogout();
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+    const form = document.getElementById("auth-form");
+    if (form) form.addEventListener("submit", handleAuthSubmit);
     checkAuth();
     const lb = document.getElementById("logout-btn");
     if (lb) lb.addEventListener("click", () => { if (confirm("로그아웃하시겠습니까? (다른 기기에서 로그인 가능해집니다)")) doLogout(); });
