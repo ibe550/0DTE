@@ -3887,9 +3887,13 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
             gamma_calc += 0 if raw_g else 1
 
         e = per.setdefault(c["K"], {"call_gex": 0.0, "put_gex": 0.0, "call_oi": 0.0, "put_oi": 0.0,
-                                    "call_vol": 0.0, "put_vol": 0.0, "iv_call": None, "iv_put": None})
-        # GEX 수량은 OI만 사용 (감사 N8 — 당일 거래량은 딜러 포지션이 아님)
-        eff_qty = c["oi"]
+                                    "call_vol": 0.0, "put_vol": 0.0, "call_qty": 0.0, "put_qty": 0.0,
+                                    "iv_call": None, "iv_put": None})
+        # GEX 수량 = OI + 당일 거래량 40% (James 결정 2026-12-22).
+        # 0DTE OI는 전날 정산분이라 당일 개시 포지션이 빠져 과소평가되고,
+        # 거래량 전부는 청산이 섞여 과대평가되므로 일부만 반영한다.
+        eff_qty = c["oi"] + 0.4 * c.get("vol", 0.0)
+        e["call_qty" if c["side"] == "C" else "put_qty"] += eff_qty
         if c.get("iv"):
             e["iv_call" if c["side"] == "C" else "iv_put"] = c["iv"]
 
@@ -3993,10 +3997,10 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
             for k, e in per.items():
                 iv_c = e.get("iv_call") or e.get("iv_put")
                 iv_p = e.get("iv_put") or e.get("iv_call")
-                if e["call_oi"] > 0 and iv_c:
-                    tot += bs_gamma(s_prime, k, T, iv_c) * e["call_oi"] * 100.0 * s_prime * s_prime * 0.01
-                if e["put_oi"] > 0 and iv_p:
-                    tot -= bs_gamma(s_prime, k, T, iv_p) * e["put_oi"] * 100.0 * s_prime * s_prime * 0.01
+                if e["call_qty"] > 0 and iv_c:
+                    tot += bs_gamma(s_prime, k, T, iv_c) * e["call_qty"] * 100.0 * s_prime * s_prime * 0.01
+                if e["put_qty"] > 0 and iv_p:
+                    tot -= bs_gamma(s_prime, k, T, iv_p) * e["put_qty"] * 100.0 * s_prime * s_prime * 0.01
             return tot
 
         step = max(1.0 / scale, S * 0.001)
@@ -4015,7 +4019,7 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
             real_gamma_flip = round(min(crossings, key=lambda x: abs(x - S)) * scale, 1)
             gamma_flip_note = "총 GEX=0 지점 (spot 그리드 재계산)"
         elif all(gv == 0 for _, gv in grid):
-            gamma_flip_note = "OI 없음 — Zero-Gamma 계산 불가"
+            gamma_flip_note = "OI·거래량 없음 — Zero-Gamma 계산 불가"
         else:
             gamma_flip_note = "±6% 구간에 Zero-Gamma 없음"
     except Exception:
@@ -4039,7 +4043,7 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
         "regime": "positive" if net_total > 0 else ("negative" if net_total < 0 else "neutral"),
         "regime_text": ("양(+) 감마 우세 - 딜러 헤지가 변동성 억제" if net_total > 0
                         else "음(−) 감마 우세 - 변동성 증폭 구간" if net_total < 0
-                        else "OI 없음 — 감마 체제 판단 불가" if (pc_call_oi + pc_put_oi) <= 0
+                        else "OI·거래량 없음 — 감마 체제 판단 불가" if sum(e["call_qty"] + e["put_qty"] for e in per.values()) <= 0
                         else "중립 감마 — 방향성 헤지 압력 약함"),
         "strike_count": len(per), "by_strike": by_strike,
         "abs_pin_strike": abs_pin_strike,
