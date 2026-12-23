@@ -155,6 +155,13 @@ function renderRsi(r) {
 // RSI 차트 (2026-11-27, James 요청 — 전화기 TradingView RSI 패널 수준).
 // SPY 5분봉 RSI-14 선 + 14일 이동평균(노란선) + 30/70 기준선 + 과매도/과매수 음영.
 // CVD 차트와 같은 SVG 방식이라 리소스 추가 없음. 데이터 없으면 숨김.
+let _lastRsiChart = null;
+let _rsiResizeTimer = null;
+window.addEventListener('resize', () => {
+    if (!_lastRsiChart) return;
+    clearTimeout(_rsiResizeTimer);
+    _rsiResizeTimer = setTimeout(() => renderRsiChart(_lastRsiChart), 150);
+});
 function renderRsiChart(rc) {
     const wrap = $('rsi-chart-wrap');
     const path = $('rsi-chart-path');
@@ -293,12 +300,18 @@ function renderRsiChart(rc) {
         }).join('');
     }
     if (xEl) {
+        // preserveAspectRatio meet 레터박스 보정: SVG 실제 콘텐츠 영역 기준 px 위치
+        const rect = svg ? svg.getBoundingClientRect() : null;
+        const scale = rect && rect.width ? Math.min(rect.width / vbW, rect.height / vbH) : 0;
+        const offsetX = scale ? (rect.width - vbW * scale) / 2 : 0;
         xEl.innerHTML = sel.map(i => {
-            const pct = ((x0 + step * i) / vbW * 100).toFixed(2);
+            const vx = x0 + step * i;
+            const left = scale ? `${(offsetX + vx * scale).toFixed(1)}px` : `${(vx / vbW * 100).toFixed(2)}%`;
             const label = (dayBreak.has(i) ? '↷' : '') + (times[i] || '');
-            return `<span style="position:absolute;left:${pct}%;top:0;transform:translateX(-50%);white-space:nowrap;">${_esc(label)}</span>`;
+            return `<span style="position:absolute;left:${left};top:0;transform:translateX(-50%);white-space:nowrap;">${_esc(label)}</span>`;
         }).join('');
     }
+    _lastRsiChart = rc;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -553,6 +566,9 @@ function _cnbcFailClear(magPrefix) {
 }
 
 function fetchCnbcMacroQuotes(force) {
+    // 잠금 해제 전에는 CNBC 시세도 받아오지 않는다 (DOM에 시세가 미리 채워지는 것 방지).
+    // 로그인 후 첫 호출은 app.js startAppPolling이 트리거한다.
+    if (!window.__AUTH_VERIFIED__) return;
     if (_cnbcInFlight) {
         if (force) _cnbcQueued = true; // 전환 시점 요청은 끝나자마자 다시 실행
         return;
