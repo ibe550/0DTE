@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v18"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v18 2026-12-23 (rev-inv kv_claim 1회화·BVC 메모 최신 1벌·토큰 중복 분기/원자 읽기·무발표일 OpEx·레벨 기준일 라벨)
+DASHBOARD_VERSION = "dashboard-v19"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v19 2026-12-23 (rev-inv kv_claim 1회화·BVC 메모 최신 1벌·토큰 중복 분기/원자 읽기·무발표일 OpEx·레벨 기준일 라벨)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -3242,11 +3242,6 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
             flash_news = _cache_peek("flash_market_news", max_age=1800)
     flash_news = flash_news or []
     now_ts = now_et.timestamp()
-    if not events:
-        _op = _opex_item(now_et.date(), False, now_ts)
-        return {"items": [_op] if _op else [], "flash_news": flash_news,
-                "source": "N/A", "error": "경제 캘린더 조회 실패"}
-
     today = now_et.date()
 
     def _next_trading_day(d):
@@ -3257,6 +3252,16 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
 
     # 다음 거래일 (주말·공휴일 건너뛰기) — 금요일 16:00 이후면 월요일이 아닌 다음 거래일
     tomorrow = _next_trading_day(today)
+
+    if not events:
+        # 캘린더 실패 시에도 OpEx는 날짜 판정이라 표시. 마감 후에는 대상일이
+        # 내일이므로 당일 OpEx가 아니라 내일 OpEx를 본다.
+        _after = (now_et.hour * 60 + now_et.minute) >= _market_close_min(now_et)
+        _op = _opex_item(tomorrow if _after else today, _after, now_ts)
+        return {"items": [_op] if _op else [], "flash_news": flash_news,
+                "source": "N/A", "error": "경제 캘린더 조회 실패",
+                "target_date": (tomorrow if _after else today).isoformat(),
+                "is_tomorrow": _after}
 
     is_tomorrow = False
     target_items = []
