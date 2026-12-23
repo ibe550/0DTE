@@ -11,7 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-# DEPLOY_MARKER: dashboard-v11 2026-12-23 (KV_ERROR truthiness 구조 차단·rev-inv 오탐 분리·조기폐장 게이지/레벨·overnight 데드라인)
+DASHBOARD_VERSION = "dashboard-v12"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v12 2026-12-23 (휴장 게이지·조기폐장 봉절단/ratio·overnight 병렬 데드라인·토큰 CAS 거절·신년 토요일 예외)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -145,6 +146,18 @@ def _cache_put(key, val, ttl=None):
                 _CACHE.pop(k, None)
 
 
+def _cache_peek(key, max_age=None):
+    """동기 계산 없이 캐시 값만 본다 (없거나 max_age 초과면 None).
+    응답 예산을 이미 소진한 뒤 외부 조회를 다시 동기 호출하지 않기 위함."""
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+    if not hit:
+        return None
+    if max_age is not None and (time.time() - hit[0]) > max_age:
+        return None
+    return hit[1]
+
+
 def cache_age(key):
     """캐시 항목 나이(초). 없으면 None — stale 표시·판정 게이트용 (감사 N3/A6)."""
     with _CACHE_LOCK:
@@ -152,7 +165,7 @@ def cache_age(key):
     return (time.time() - hit[0]) if hit else None
 
 
-def _spawn_refresh(key, fn):
+def _spawn_refresh(key, fn, ttl=None):
     """SWR 백그라운드 갱신을 전용 풀에 제출. 호출 전에 _REFRESHING 선점 완료 상태여야 한다."""
     global _REFRESH_PENDING
     with _CACHE_LOCK:
@@ -167,7 +180,9 @@ def _spawn_refresh(key, fn):
             v = fn()
             if v is not None:
                 with _CACHE_LOCK:
-                    _cache_put(key, v)  # ttl은 기존 항목에서 승계
+                    # ttl을 명시 전달 — 갱신 중 상한 퇴출로 항목이 지워졌으면
+                    # 승계할 old가 없어 ttl=None(만료 퇴출 제외)으로 유실된다
+                    _cache_put(key, v, ttl=ttl)
         except Exception:
             logger.exception("cache background refresh failed: %s", key)
         finally:
@@ -224,7 +239,7 @@ def cached(key, ttl, fn, max_stale=None):
                 leader = False
     if stale_val is not None:
         if spawn:
-            _spawn_refresh(key, fn)
+            _spawn_refresh(key, fn, ttl=ttl)
         return stale_val
     if not leader:
         # 다른 스레드가 계산 중 — 결과를 기다려 공유한다 (재계산 폭주 방지)
@@ -686,8 +701,13 @@ def _good_friday(year):
 def _market_holidays(year):
     """해당 연도 NYSE 휴장일 집합 (관측일 기준)."""
     from datetime import date as _date
+    # 신년: 토요일이면 전년 12/31 대체 휴장이 없다 (NYSE Rule 7.2 예외 —
+    # 회계연도 말일. 2028-01-01 토요일 → 2027-12-31 정상 개장).
+    # 일요일이면 월요일 관측 휴장.
+    _ny = _date(year, 1, 1)
+    _ny_obs = _ny + timedelta(days=1) if _ny.weekday() == 6 else _ny
     days = {
-        _observed(_date(year, 1, 1)),          # 신년
+        _ny_obs,                               # 신년
         _nth_weekday(year, 1, 0, 3),           # MLK
         _nth_weekday(year, 2, 0, 3),           # Presidents
         _good_friday(year),                    # 성금요일
@@ -698,8 +718,8 @@ def _market_holidays(year):
         _nth_weekday(year, 11, 3, 4),          # 추수감사절
         _observed(_date(year, 12, 25)),        # 크리스마스
     }
-    # 신년 관측일이 전년 12/31로 당겨지는 경우(1/1 토요일)도 포함
-    days.add(_observed(_date(year + 1, 1, 1)))
+    # 다음 해 신년이 일요일이면 관측일이 그 해 1/2라 이 해 집합에
+    # 들어갈 일이 없고, 토요일이면 대체 휴장이 없으므로 추가하지 않는다.
     return days
 
 
@@ -1428,6 +1448,25 @@ def get_schwab_token(force_refresh=False):
                         KV_KEY_ACCESS_DEAD,
                         _acc[1], _exp_item[1], str(int(_acc[2])))
             oks.append(_r is not KV_ERROR)
+            if _r == 0:
+                # 저장 거절: dead 마커에 있거나 더 새 토큰(exp 큰)이 이미
+                # KV에 있다. 거절된 토큰을 그대로 반환하면 폐기/구토큰으로
+                # 호출부가 401을 맞는다 — KV의 현행 토큰으로 교체하거나,
+                # 폐기된 경우면 실패로 돌린다.
+                if token and _token_is_dead(token):
+                    logger.warning("schwab token save rejected (dead) - not returning it")
+                    return None, "Schwab 토큰 폐기됨 (재갱신 필요)"
+                _kv_cur = kv_get(KV_KEY_ACCESS)
+                _kv_exp = num(kv_get(KV_KEY_ACCESS_EXP)) if _kv_cur is not KV_ERROR else None
+                if (_kv_cur is not KV_ERROR and _kv_cur and _kv_cur != token
+                        and not _token_is_dead(_kv_cur)
+                        and _kv_exp and time.time() < _kv_exp - 30):
+                    with _TOKEN_LOCK:
+                        if not _token_is_dead(_kv_cur):
+                            _TOKEN["value"] = _kv_cur
+                            _TOKEN["exp"] = _kv_exp - 30
+                    return _kv_cur, "연결됨 (공유 캐시)"
+                logger.warning("schwab token save rejected by Lua CAS (newer token exists)")
         if not all(oks):
             msg += " (KV 저장 실패 — 재인증 필요할 수 있음)"
             logger.error("schwab token KV save failed oks=%s", oks)
@@ -2343,45 +2382,66 @@ def _build_overnight(now_et, es_price, deadline=None):
     idx = {}
     specs = [("nikkei", "^N225", "닛케이"), ("hangseng", "^HSI", "항셍"),
              ("dax", "^GDAXI", "DAX"), ("ftse", "^FTSE", "FTSE")]
+    # 지수·주도주·기준가·이벤트를 한 번에 병렬 제출한다 (2단계 순차 제출이면
+    # 앞 단계 대기가 뒷 단계 타임아웃 여유를 잡아먹는다). 동기 호출
+    # (_yahoo_prev_ref·_leader_headline·_eu_asia_events)도 풀에 올려
+    # 결과 대기를 공유 데드라인으로 캡한다 — 내부 타임아웃(3.5~5초)이
+    # 잔여 시간보다 길어도 응답 예산을 넘기지 않는다.
+    _pre = (now_et.hour * 60 + now_et.minute) < 570
+    futs = {}
+    lfuts = {}
+    f_prev = f_events = None
     try:
         futs = {key: _ext_submit(cached, f"yahoo_idx:{sym}", 120, lambda s=sym: _yahoo_index(s))
                 for key, sym, _n in specs}
+        lfuts = {sym: _ext_submit(cached, f"yahoo_leader:{'pre' if _pre else 'rth'}:{sym}", 120,
+                                  lambda s=sym, p=_pre: _yahoo_leader(s, premarket=p))
+                 for sym, _n in LEADER_SYMBOLS}
+        f_prev = _ext_submit(_yahoo_prev_ref, "ES=F")
+        f_events = _ext_submit(_eu_asia_events, now_et)
+    except Exception:
+        logger.exception("overnight submit failed")
+
+    def _await(fut):
+        try:
+            return fut.result(timeout=_remain()) if fut and _remain() > 0 else None
+        except Exception:
+            return None
+
+    try:
         for key, _sym, name in specs:
-            try:
-                q = futs[key].result(timeout=_remain()) if futs[key] and _remain() > 0 else None
-            except Exception:
-                q = None
+            q = _await(futs.get(key))
             if q:
                 idx[key] = {"name": name, "pct": q["pct"]}
     except Exception:
         logger.exception("overnight index fetch failed")
     gap = None
     try:
-        prev = _yahoo_prev_ref("ES=F") if _remain() > 0.5 else None
+        prev = _await(f_prev)
         if es_price and prev:
             gap = round((es_price - prev) / prev * 100, 2)
             if abs(gap) > 20:  # 기준가 오조회 시(2026-10-28 "ES"=Eversource $67.55) 쓰레기 표시 방지
                 gap = None
     except Exception:
-        logger.debug("suppressed exception at line 2007", exc_info=True)
+        logger.debug("suppressed exception in overnight gap", exc_info=True)
     all_leaders = []
     try:
         # 09:30 이후에는 장전 기준(regularMarketPrice=현재가)이 등락을
         # ~0%로 만들어 주도주 표시가 죽으므로 정규장 기준으로 전환한다.
-        _pre = (now_et.hour * 60 + now_et.minute) < 570
-        lfuts = {sym: _ext_submit(cached, f"yahoo_leader:{'pre' if _pre else 'rth'}:{sym}", 120,
-                                  lambda s=sym, p=_pre: _yahoo_leader(s, premarket=p))
-                 for sym, _n in LEADER_SYMBOLS}
+        _cand = []
         for sym, name in LEADER_SYMBOLS:
-            try:
-                q = lfuts[sym].result(timeout=_remain()) if lfuts[sym] and _remain() > 0 else None
-            except Exception:
-                q = None
-            if q and abs(q["pct"]) >= 1.0 and _remain() > 0.5:
-                hl = cached(f"leader_hl:{sym}", 600, lambda s=sym, n=[name]: _leader_headline(s, n, "12h"))
-                if hl:
-                    all_leaders.append({"sym": sym, "name": name, "pct": q["pct"],
-                                        "title": hl["title"], "source": hl["source"]})
+            q = _await(lfuts.get(sym))
+            if q and abs(q["pct"]) >= 1.0:
+                _cand.append((sym, name, q))
+        # 헤드라인도 병렬 제출 + 데드라인 캡 (종목별 순차 동기 호출 금지)
+        _hfuts = {sym: _ext_submit(cached, f"leader_hl:{sym}", 600,
+                                   lambda s=sym, n=[name]: _leader_headline(s, n, "12h"))
+                  for sym, name, _q in _cand}
+        for sym, name, q in _cand:
+            hl = _await(_hfuts.get(sym))
+            if hl:
+                all_leaders.append({"sym": sym, "name": name, "pct": q["pct"],
+                                    "title": hl["title"], "source": hl["source"]})
     except Exception:
         all_leaders = []
     leaders = all_leaders[:2]
@@ -2389,7 +2449,7 @@ def _build_overnight(now_et, es_price, deadline=None):
     return {"asia": [idx[k] for k in ("nikkei", "hangseng") if k in idx],
             "europe": [idx[k] for k in ("dax", "ftse") if k in idx],
             "es_gap_pct": gap,
-            "events": _eu_asia_events(now_et) if _remain() > 0.5 else [],
+            "events": _await(f_events) or [],
             "leaders": leaders, "cause": cause}
 
 
@@ -2565,6 +2625,10 @@ def _rth_vol_gauge(es_candles, now_et):
         mins = now_et.hour * 60 + now_et.minute
         if mins < 570:
             return None  # 정규장 전 — 야간 게이지를 쓴다
+        if now_et.weekday() >= 5 or _is_market_holiday(now_et):
+            # 주말·휴장일 prior_rth: 전일 전체 거래량을 당일 경과 비율로
+            # 나누면 수십 배로 부풀려진다. 게이지를 표시하지 않는다.
+            return None
         rth_start = ET.localize(datetime(now_et.year, now_et.month, now_et.day, 9, 30, 0))
         rth_start_ts = int(rth_start.timestamp())
         now_ts = int(now_et.timestamp())
@@ -2579,9 +2643,11 @@ def _rth_vol_gauge(es_candles, now_et):
         # 현재까지 거래량 — Schwab ES 캔들 우선
         vol_so_far = None
         if es_candles:
-            bars, _, _ = get_rth_session(es_candles, now_et)
-            if bars:
+            bars, _is_prior, _ = get_rth_session(es_candles, now_et)
+            if bars and not _is_prior:
                 vol_so_far = sum(c.get("v") or 0 for c in bars)
+            # 평일 09:30 직후 첫 봉 전(is_prior)이면 전일 거래량을
+            # 당일 것으로 잡지 않는다 — 아래 Yahoo 당일 구간으로 폴백
         y5 = _yahoo_es_1m_5d()
         if vol_so_far is None and y5:
             vol_so_far = sum(c["v"] for c in y5 if rth_start_ts <= c["t"] <= now_ts)
@@ -2613,6 +2679,11 @@ def _rth_vol_gauge(es_candles, now_et):
             if len(totals) >= 2:
                 avg = sum(totals) / len(totals)
                 days_n = len(totals)
+        if avg and _win_min < _RTH_VOL_WIN_MIN:
+            # 조기폐장일: avg는 390분 정규장 평균이라 반나절 예상치를
+            # 하루치와 비교하면 ratio가 절반으로 나온다. 세션 길이
+            # 비례로 정규화해 분당 페이스 기준으로 비교한다.
+            avg = avg * (_win_min / _RTH_VOL_WIN_MIN)
 
         return _vol_gauge_calc(vol_so_far, avg, frac, "rth", days_n, elapsed_min=elapsed_min)
     except Exception:
@@ -2812,9 +2883,16 @@ def _opex_info(target_date):
     return ("quad" if is_quad else "monthly", is_quad)
 
 
-def get_today_econ_events(now_et, spy_5m_candles, ratio):
-    events = cached("econ_events_data", 1800, fetch_global_econ_calendar)
-    flash_news = fetch_flash_market_news()
+def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
+    if deadline is not None and time.time() > deadline - 0.5:
+        # 예산 소진: f_cal/f_news가 타임아웃된 직후 같은 조회를 동기로
+        # 재호출하면 외부 지연이 그대로 얹힌다. 캐시에 있는 것만 쓴다
+        # (백그라운드 작업이 캐시를 채우면 다음 폴링에서 반영).
+        events = _cache_peek("econ_events_data", max_age=1800 * 10)
+        flash_news = _cache_peek("flash_market_news", max_age=1800) or []
+    else:
+        events = cached("econ_events_data", 1800, fetch_global_econ_calendar)
+        flash_news = fetch_flash_market_news()
     now_ts = now_et.timestamp()
     if not events:
         return {"items": [], "flash_news": flash_news, "source": "N/A", "error": "경제 캘린더 조회 실패"}
@@ -2910,7 +2988,8 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio):
 TF_SPEC = {
     "1m": (1, 2, None),
     "5m": (1, 2, 5),
-    "10m": (1, 2, 10),
+    "10m": (1, 5, 10),   # 5일치: 주말+휴장 뒤(예: 12/28 월 장전) 베이시스 기준인
+                         # 전 거래일 마감-10분 봉(12/24 12:50)이 period=2 범위를 벗어난다
     "15m": (1, 2, 15),
     "30m": (1, 5, 30),    # 30분봉도 5일치 (2일치면 주말 포함 시 1거래일 13봉 < RSI-14 필요 15봉이라 배지 안 뜸 — 2026-12-01 30m RSI 누락 버그)
     "1h": (1, 5, 60),    # 1시간봉도 5일치 실시간 1분봉으로 합성 (장 시작 즉시 1H 봉 생성 + RSI 기간 확보)
@@ -2964,7 +3043,9 @@ def aggregate_candles(candles, minutes):
 
         # 정규장(09:30 = 570분) 기준으로 시간 슬롯 정렬 (09:30~10:29 -> 09:30 봉으로 생성되어 누락 원천 방지)
         # 단, 16:00 이후 봉은 정규 슬롯에 포함시키지 않음 (1H처럼 큰 봉에서 16:00~ 시간외 거래량이 15:30 봉에 섞이는 것 방지)
-        if 570 <= total_min < 960:
+        # 마감 시각은 그날 기준 — 조기폐장일(13:00) 시간외 봉이 마지막
+        # 정규 슬롯(12:30 1H 봉 등)에 섞이지 않게 한다
+        if 570 <= total_min < _market_close_min(dt.date()):
             idx = (total_min - 570) // minutes
             slot_min = 570 + idx * minutes
         else:
@@ -3697,11 +3778,27 @@ def fetch_schwab_chain(token, today_date):
             for mk in ("callExpDateMap", "putExpDateMap"):
                 for k in (data.get(mk) or {}).keys():
                     exps.add(k.split(":")[0])
-        if t not in exps:
+        # 월간 만기일에 $SPX가 AM 계약만 반환하면 t in exps라 폴백을
+        # 건너뛰고 AM 체인을 그대로 쓰게 된다. PM(SPXW) 계약이 하나도
+        # 없으면 $SPXW로 폴백한다.
+        _has_pm = False
+        if isinstance(data, dict):
+            for mk in ("callExpDateMap", "putExpDateMap"):
+                for k, strikes in (data.get(mk) or {}).items():
+                    if k.split(":")[0] != t:
+                        continue
+                    for arr in (strikes or {}).values():
+                        for o in arr or []:
+                            if isinstance(o, dict) and (
+                                    str(o.get("settlementType") or "").strip().upper() in ("P", "PM")
+                                    or str(o.get("symbol") or "").strip().startswith("SPXW")):
+                                _has_pm = True
+        if t not in exps or not _has_pm:
             data_spxw = schwab_get(token, "/chains", {"symbol": "$SPXW", "contractType": "ALL", "strikeCount": 80, "includeUnderlyingQuote": "false", "fromDate": t, "toDate": t}, timeout=6)
             if isinstance(data_spxw, dict):
-                data, used_sym = data_spxw, "$SPXW"
-                exps = {k.split(":")[0] for mk in ("callExpDateMap", "putExpDateMap") for k in (data.get(mk) or {}).keys()}
+                _exps_w = {k.split(":")[0] for mk in ("callExpDateMap", "putExpDateMap") for k in (data_spxw.get(mk) or {}).keys()}
+                if t in _exps_w or t not in exps:
+                    data, used_sym, exps = data_spxw, "$SPXW", _exps_w
         return data, used_sym, t in exps
 
     d = today_date
@@ -4620,7 +4717,6 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
         # 확립 봉의 마감 시각(+5) — flip at 등 다른 곳과 일관 (시작 분이면 5분 이름)
         out["seg_established_at"] = _hm(bars5[_ei]["m"] + 5) if _ei is not None and _ei < len(bars5) else out["seg_from"]
         out["seg_change"] = round(seg["ext"] - seg["start_px"], 1)
-        out["defense"] = round(seg["defense"], 1) if seg["defense"] is not None else None
         # 루프 판정과 같은 직전 상태 기준으로 표시 신호를 평가한다
         # (장대 양방향 봉에서 현재 봉 극값이 방어선을 먼저 바꿔 표시가
         # 판정과 어긋나는 것 방지). 세그먼트가 재시작됐으면 현재 seg 사용.
@@ -4628,6 +4724,9 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
         if (_last_prev_seg and _last_prev_seg.get("dir") == seg["dir"]
                 and _last_prev_seg.get("start_i") == seg["start_i"]):
             _disp_seg = _last_prev_seg
+        # 표시 방어선도 판정 기준(_disp_seg)과 같은 값으로 — 갱신된
+        # seg["defense"]를 내보내면 신호(orr)와 화면 레벨이 어긋난다
+        out["defense"] = round(_disp_seg["defense"], 1) if _disp_seg.get("defense") is not None else None
         sig = _pillars(last_i, _disp_seg)
         # ②번 실시간 보정: 현재가도 방어선 버퍼 밖에 있어야 유지로 인정
         if sig["orr"] and _disp_seg.get("defense") is not None:
@@ -4789,6 +4888,20 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
 
     # 무효 표시 래치 + 텔레그램 후보. 발송 중복은 발송 선점이 막는다.
     # 유령 확정(이번 워크에서 재현 안 됨)은 20분 지난 경우 알람하지 않는다 (사소 1).
+    # 장 마감 후 재실행: 닫힌 당일 봉 재평가는 표시 전용이다. 알림
+    # 후보(new_*)를 만들지 않는다 (텔레그램 마감 게이트와 이중 방어 —
+    # 마감 직후 확정/무효 후보가 다음 폴링까지 살아남는 것 방지).
+    _after_close = (now_et.weekday() < 5 and not _is_market_holiday(now_et)
+                    and now_min >= _market_close_min(now_et))
+    out["after_close"] = bool(_after_close)
+    if _after_close:
+        out["new_flips"] = []
+        out["new_flip"] = None
+        out["new_warn"] = None
+        out["new_early"] = None
+        # 무효 래치/알람도 마감 후에는 만들지 않는다 (표시 note는 유지)
+        invalidated = False
+
     if invalidated and last_flip:
         ikey = f"rev-inv:{sess_date}:{last_flip['at']}:{last_flip['to']}"
         _REV_INV_MEM.add(ikey)
@@ -5280,7 +5393,6 @@ async def api_login(request: Request):
     if int(_lr[0]) == -2:
         return JSONResponse({"ok": False, "error": "TAKEOVER_REQUIRED",
                              "message": "다른 기기에서 이미 사용 중입니다. 이 기기로 전환하시겠습니까?"}, status_code=403)
-    rev = int(_lr[1])
     token = _new_token  # Lua 안에서 바인딩과 원자적으로 저장 완료
     kv_set(f"auth:last:{user}", datetime.now(ET).strftime("%Y-%m-%d %H:%M"))
     return {"ok": True, "token": token, "user": user}
@@ -5501,6 +5613,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
             "data_age_sec": round(_q_age_q) if _q_age_q is not None else None,
             "source_summary": f"Schwab {schwab_cnt_q} · Realtime Hybrid{_stale_q}",
             "schwab_status": schwab_msg,
+            "dashboard_version": DASHBOARD_VERSION,
             "presence": _presence_payload(auth_user),
             "spx": q_spx,
             "es": quotes.get("es"),
@@ -5557,7 +5670,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
             ratio = _safe_ratio(_spx_sess[-1]["c"], _spy_sess[-1]["c"]) or ratio
 
     spy_5m_bars = spy_5m.get("candles") if spy_5m else []
-    econ_events = get_today_econ_events(now_et, spy_5m_bars, ratio)
+    econ_events = get_today_econ_events(now_et, spy_5m_bars, ratio, deadline=t0 + RESP_BUDGET)
 
     # VP/VWAP 환산비: 표시 세션이 종료된 상태(장전·장후·주말)에서는 실시간 비율을 쓰지 않는다.
     # $SPX 호가는 직전 종가에 멈춰 있는데 SPY만 시간외로 움직여 비율이 틀어지기 때문
@@ -5565,7 +5678,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
     # 종료된 세션은 SPX 세션 종가(동결된 spx_p) ÷ 세션 마지막 SPY 캔들 종가로 환산한다.
     ratio_vp = ratio
     _sess_bars, _sess_prior, _ = get_rth_session(spy_5m_bars, now_et)
-    _rth_now = _is_rth(now_et)
+    _rth_now = _is_rth_now  # 위에서 계산한 값 재사용 (중복 변수 제거)
     if _sess_bars and spx_p and not (_rth_now and not _sess_prior):
         if _sess_bars[-1].get("c"):
             ratio_vp = _safe_ratio(spx_p, _sess_bars[-1]["c"]) or ratio_vp
@@ -5768,6 +5881,7 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         "data_age_sec": round(_q_age) if _q_age is not None else None,
         "source_summary": f"Schwab {schwab_cnt} · Realtime Hybrid{_stale_note}",
         "schwab_status": schwab_msg,
+        "dashboard_version": DASHBOARD_VERSION,
         "shock_alert": shock_alert,
         "spx": q_spx,
         "es": quotes.get("es"),
@@ -5850,7 +5964,15 @@ def schwab_callback(request: Request, code: Optional[str] = None, state: Optiona
         return HTMLResponse(f"<h1>토큰 교환 오류</h1><p>{html_lib.escape(type(e).__name__)}</p>", status_code=502)
     if res.status_code != 200:
         return HTMLResponse("<h1>토큰 교환 실패</h1>", status_code=400)
-    body = res.json()
+    try:
+        body = res.json()
+    except Exception:
+        logger.exception("schwab callback: non-JSON 200 response")
+        return HTMLResponse("<h1>토큰 교환 오류</h1><p>Schwab 응답을 해석할 수 없습니다.</p>",
+                            status_code=502)
+    if not isinstance(body, dict):
+        return HTMLResponse("<h1>토큰 교환 오류</h1><p>Schwab 응답 형식이 올바르지 않습니다.</p>",
+                            status_code=502)
     refresh_token = body.get("refresh_token")
     access_token = body.get("access_token")
     ttl = int(num(body.get("expires_in")) or 1800)
