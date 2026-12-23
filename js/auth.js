@@ -153,7 +153,7 @@ async function handleAuthSubmit(e) {
     const user = userEl.value.trim();
     const pw = input.value;
     if (!user || !pw) return;
-    if (user.length > 128 || pw.length > 512) {
+    if (user.length > 64 || pw.length > 512) {
         if (err) { err.innerText = "입력 길이가 너무 깁니다."; err.classList.remove("hidden"); }
         input.value = "";
         return;
