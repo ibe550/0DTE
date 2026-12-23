@@ -174,7 +174,7 @@ function renderRsiChart(rc) {
     const s = (rc && Array.isArray(rc.series)) ? rc.series : [];
     if (s.length < 2) {
         // 숨길 때 이전 선·라벨·현재값이 남지 않게 전부 비운다
-        wrap.style.display = 'none';
+        wrap.classList.add('hidden');
         path.setAttribute('d', '');
         if (maPath) maPath.setAttribute('d', '');
         if (divG) while (divG.firstChild) divG.removeChild(divG.firstChild);
@@ -183,7 +183,7 @@ function renderRsiChart(rc) {
         if (valEl) valEl.textContent = '--';
         return;
     }
-    wrap.style.display = '';
+    wrap.classList.remove('hidden');
     // viewBox 폭은 SVG에서 읽는다 (하드코딩 금지). 좌표: x 35~폭-5, y = 110 - RSI.
     const svg = $('rsi-chart-svg');
     const vbW = (svg && svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width) || 500;
