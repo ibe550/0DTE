@@ -238,7 +238,7 @@ function renderRsiChart(rc) {
         }
         xEl.innerHTML = sel.map(i => {
             const pct = ((x0 + step * i) / 500 * 100).toFixed(2);
-            return `<span style="position:absolute;left:${pct}%;top:0;transform:translateX(-50%);white-space:nowrap;">${times[i] || ''}</span>`;
+            return `<span style="position:absolute;left:${pct}%;top:0;transform:translateX(-50%);white-space:nowrap;">${escapeHtml(times[i] || '')}</span>`;
         }).join('');
     }
 }
@@ -300,7 +300,7 @@ function renderShockAlert(alert) {
         $('shock-alert-elapsed').className = `text-[9px] sm:text-xs lg:text-sm font-mono font-bold px-1.5 lg:px-2 py-0.5 rounded ${isSurge ? 'bg-emerald-900/80 text-emerald-200' : (isDrop ? 'bg-rose-900/80 text-rose-200' : 'bg-purple-900/80 text-purple-200')}`;
         setText('shock-alert-elapsed', alert.elapsed_text);
     }
-    $('shock-alert-reasons').innerHTML = (alert.details || []).map(d => `<div class="flex items-center space-x-1.5"><span class="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full ${isSurge ? 'bg-emerald-400' : (isDrop ? 'bg-rose-400' : 'bg-purple-400')} inline-block"></span><span class="font-bold">${d}</span></div>`).join('');
+    $('shock-alert-reasons').innerHTML = (alert.details || []).map(d => `<div class="flex items-center space-x-1.5"><span class="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full ${isSurge ? 'bg-emerald-400' : (isDrop ? 'bg-rose-400' : 'bg-purple-400')} inline-block"></span><span class="font-bold">${escapeHtml(d)}</span></div>`).join('');
 }
 
 function renderStatus(data) {
@@ -323,8 +323,9 @@ function applyMacroCardStyle(prefix, price, change, changePct, sourceLabel, extr
     if (!priceEl || !changeEl || price === null || price === undefined || isNaN(price)) return;
 
     var pNum = Number(price);
-    var cNum = Number(change || 0);
-    var pctNum = Number(changePct || 0);
+    if (!isFinite(pNum) || pNum <= 0) return;
+    var cNum = isFinite(Number(change)) ? Number(change) : 0;
+    var pctNum = isFinite(Number(changePct)) ? Number(changePct) : 0;
     var sign = cNum > 0 ? '+' : '';
 
     priceEl.textContent = useComma
@@ -359,7 +360,10 @@ function handleEtfWithExtended(prefix, baseLabel, q, regPrice, regChg, regPct) {
         var extPrice = parseFloat(String(ext.last).replace(/[^0-9.-]/g, ''));
         var extChg = parseFloat(String(ext.change || '0').replace(/[^0-9.-]/g, ''));
         var extPct = parseFloat(String(ext.change_pct || '0').replace(/[^0-9.-]/g, ''));
-        if (!isNaN(extPrice) && extPrice > 0) {
+        // 시간외 값이 종가의 절반~2배를 벗어나면 조작/오염 값으로 보고 종가 표시로 폴백 (감사 사소 12)
+        if (isFinite(extPrice) && extPrice > 0 && isFinite(regPrice) && regPrice > 0
+            && extPrice >= regPrice * 0.5 && extPrice <= regPrice * 2
+            && (!isFinite(extPct) || Math.abs(extPct) <= 60)) {
             var tag = ext.type === 'PRE' ? 'PRE' : 'AH';
             applyMacroCardStyle(prefix, extPrice, extChg, extPct, 'CNBC (' + tag + ')', '종가 ' + regPrice.toFixed(2), false);
             return;
@@ -368,13 +372,27 @@ function handleEtfWithExtended(prefix, baseLabel, q, regPrice, regChg, regPct) {
     applyMacroCardStyle(prefix, regPrice, regChg, regPct, 'CNBC (' + baseLabel + ')', null, false);
 }
 
+// CNBC 폴링 in-flight/seq 가드 + 타임아웃 (감사 S7). USO도 여기서 직접 받으므로
+// 공개 프록시(allorigins/codetabs) 경유 Yahoo 조회는 제거됨 (감사 사소 12).
+var _cnbcInFlight = false;
+var _cnbcSeq = 0;
+// 종목별 상식 범위 — 범위 밖 값은 조작/오염으로 보고 표시하지 않음
+var CNBC_PRICE_RANGE = {
+    '@SP.1': [500, 30000], 'MAGS': [1, 2000], '@CL.1': [1, 500], '@LCO.1': [1, 500],
+    'USO': [1, 1000], 'US3M': [0, 25], 'US10Y': [0, 25], 'US30Y': [0, 25]
+};
+
 function fetchCnbcMacroQuotes() {
+    if (_cnbcInFlight) return; // 이전 폴링이 끝나기 전 중복 호출 방지 (응답은 도착 시점 모드로 렌더됨)
+    _cnbcInFlight = true;
+    var mySeq = ++_cnbcSeq;
     // ES(@SP.1), WTI(@CL.1), BRENT(@LCO.1) 포함 8종목 모두 한 번에 호출하여 N/A 원천 방지
     var url = 'https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=@SP.1%7CMAGS%7C@CL.1%7C@LCO.1%7CUSO%7CUS3M%7CUS10Y%7CUS30Y&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json';
 
-    fetch(url)
-        .then(function(r) { return r.json(); })
+    fetchWithTimeout(url, {}, 12000)
+        .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
         .then(function(d) {
+            if (mySeq !== _cnbcSeq) return; // 오래된 응답 폐기
             var list = d && d.FormattedQuoteResult && d.FormattedQuoteResult.FormattedQuote;
             if (!Array.isArray(list)) return;
 
@@ -388,6 +406,11 @@ function fetchCnbcMacroQuotes() {
                 var regPrice = parseFloat(String(q.last).replace(/[^0-9.-]/g, ''));
                 var regChg = parseFloat(String(q.change || '0').replace(/[^0-9.-]/g, ''));
                 var regPct = parseFloat(String(q.change_pct || '0').replace(/[^0-9.-]/g, ''));
+                var range = CNBC_PRICE_RANGE[sym];
+                if (!isFinite(regPrice) || (range && (regPrice < range[0] || regPrice > range[1]))) return;
+                if (isFinite(regPct) && Math.abs(regPct) > 60) return; // 하루 ±60% 초과는 오염 값으로 간주
+                if (!isFinite(regChg)) regChg = 0;
+                if (!isFinite(regPct)) regPct = 0;
 
                 if (sym === '@SP.1') {
                     applyMacroCardStyle('es', regPrice, regChg, regPct, 'CNBC (ES)', null, true);
@@ -417,7 +440,8 @@ function fetchCnbcMacroQuotes() {
                 setTone('yield-spread', spreadBp < 0 ? 'text-rose-400' : 'text-emerald-400');
             }
         })
-        .catch(function() {});
+        .catch(function() {})
+        .finally(function() { if (mySeq === _cnbcSeq) _cnbcInFlight = false; });
 }
 
 document.addEventListener('DOMContentLoaded', function() {
