@@ -179,7 +179,7 @@ function clearCvdStale(reason) {
     var _vgc = document.getElementById('cvd-vol-gauge');
     if (_vgc) _vgc.innerHTML = '';
     var onl = document.getElementById('cvd-overnight-line');
-    if (onl) onl.style.display = 'none';
+    if (onl) onl.classList.add('hidden');
 }
 
 function renderCvd(cvd) {
@@ -612,10 +612,10 @@ function renderCvdOvernight(cvdOn, mainMode) {
     var el = document.getElementById('cvd-overnight-line');
     if (!el) return;
     if (!cvdOn || !cvdOn.bars || !cvdOn.bars.length || mainMode === 'overnight_live' || mainMode === 'rth_live') {
-        el.style.display = 'none';
+        el.classList.add('hidden');
         return;
     }
-    el.style.display = '';
+    el.classList.remove('hidden');
     var toneTxt = cvdOn.tone === 'bull' ? '매수 우세' : (cvdOn.tone === 'bear' ? '매도 우세' : '균형');
     var toneCls = cvdOn.tone === 'bull' ? 'text-emerald-300' : (cvdOn.tone === 'bear' ? 'text-rose-300' : 'text-slate-300');
     var scale = Number(cvdOn.vol_scale) > 0 ? Number(cvdOn.vol_scale) : 1000;
