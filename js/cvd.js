@@ -10,7 +10,8 @@ function cvdApiUrl() {
 // escHtml(utils.js) 로드 순서 의존 제거: 없으면 자체 구현으로 폴백하고,
 // 숫자 등 비문자열도 String 변환 후 이스케이프한다.
 function escHtml(s) {
-    if (typeof escapeHtml === 'function') return escapeHtml(s);
+    // 전역 escapeHtml에 의존하지 않는 자체 구현 (이름이 비슷해 재귀 호출로
+    // 렌더링 전체가 죽었던 사고 재발 방지 — 2026-12-22 야간 CVD 중단)
     if (s === null || s === undefined) return '';
     return String(s).replace(/[&<>"']/g, function(c) {
         return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -159,9 +160,9 @@ function clearCvdStale(reason) {
         safeSet('cvd-sell-pct-' + w, '▼ Sell --');
     });
     var bf = document.getElementById('cvd-bar-fill');
-    if (bf) bf.style.width = '0%';
+    if (bf) { bf.style.flex = 'none'; bf.style.width = '0%'; }
     var sf = document.getElementById('cvd-sell-fill');
-    if (sf) sf.style.width = '0%';
+    if (sf) { sf.style.flex = 'none'; sf.style.width = '0%'; }
     var pill0 = document.getElementById('cvd-status-pill');
     if (pill0) {
         pill0.textContent = '• Balanced';
@@ -310,6 +311,7 @@ function renderCvdDirect(cvd) {
     safeSet('cvd-total-vol', cvd.total_vol || fmtVolM(totalVolShares));
     // 거래량 게이지 알림 pill (2026-11-19): 합계 옆에 평소보다 많음/적음 표시 (야간/본장 세션 자동)
     var vgEl = document.getElementById('cvd-vol-gauge');
+    try {
     if (vgEl) {
         var gv = cvd.vol_gauge;
         if (gv) {
@@ -323,6 +325,11 @@ function renderCvdDirect(cvd) {
             vgEl.innerHTML = '<span style="background:' + toneBg + ';color:' + toneFg + ';font-weight:700;padding:1px 6px;border-radius:9999px;white-space:nowrap" title="' + escHtml(title) + '">' + escHtml(gv.label) + escHtml(pctTxt) + '</span>';
             vgEl.title = title;
         } else { vgEl.innerHTML = ''; }
+    }
+    } catch (e) {
+        // 게이지는 부가 표시 — 실패해도 막대·Buy%·요약 렌더링을 막지 않는다
+        if (vgEl) vgEl.innerHTML = '';
+        if (window.console) console.error('CVD vol gauge 렌더링 에러:', e);
     }
     var lastCvdShares = Number(lastBar.cvd_line !== undefined ? lastBar.cvd_line : (lastBar.cvd || 0)) * unitMult;
     safeSet('cvd-inspect-cvd', fmtSignedM(lastCvdShares));
@@ -360,9 +367,9 @@ function renderCvdDirect(cvd) {
     }
 
     var barFill = document.getElementById('cvd-bar-fill');
-    if (barFill) barFill.style.width = Math.max(0, Math.min(100, Number(buyPctRound) || 0)) + '%';
+    if (barFill) { barFill.style.flex = 'none'; barFill.style.width = Math.max(0, Math.min(100, Number(buyPctRound) || 0)) + '%'; }
     var sellFill = document.getElementById('cvd-sell-fill');
-    if (sellFill) sellFill.style.width = Math.max(0, Math.min(100, Number(sellPctRound) || 0)) + '%';
+    if (sellFill) { sellFill.style.flex = 'none'; sellFill.style.width = Math.max(0, Math.min(100, Number(sellPctRound) || 0)) + '%'; }
 
     var extraTxt = '';
     if (cvd.fallback_note) {
