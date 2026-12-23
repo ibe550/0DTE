@@ -2,12 +2,97 @@ let currentGexData = null;
 let currentSpotPrice = null;
 let currentLevels = null;
 let chartBars = [];
+let chartStepX = 0;
+
+// 전역 의존성 가드 — utils.js 로드 순서가 어긋나도 차트가 죽지 않게 로컬 폴백 사용
+const _g$ = (typeof $ === 'function') ? $ : (id) => document.getElementById(id);
+const _gNA = (typeof NA !== 'undefined') ? NA : 'N/A';
+const _gIsNum = (typeof isNum === 'function') ? isNum : (v) => typeof v === 'number' && isFinite(v);
+const _gFmt = (typeof fmt === 'function') ? fmt
+    : (v, d = 2) => (_gIsNum(v) ? v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }) : _gNA);
+const _gSrcShort = (typeof srcShort === 'function') ? srcShort
+    : (s) => (!s ? _gNA : String(s).replace('Charles Schwab', 'Schwab').replace('Yahoo Finance', 'Yahoo'));
+function _gSetText(id, v) {
+    if (typeof setText === 'function') { setText(id, v); return; }
+    const el = _g$(id);
+    if (el) el.innerText = (v === null || v === undefined || v === '') ? _gNA : v;
+}
+
+// ctx.roundRect 미지원(구형 iOS WebView) 폴백
+function _gRoundRect(ctx, x, y, w, h, r) {
+    const radii = Array.isArray(r) ? r : [r, r, r, r];
+    if (typeof ctx.roundRect === 'function') { ctx.roundRect(x, y, w, h, radii); return; }
+    const [tl, tr, br, bl] = radii.map(v => Math.max(0, Math.min(v || 0, w / 2, h / 2)));
+    ctx.moveTo(x + tl, y);
+    ctx.lineTo(x + w - tr, y); ctx.arcTo(x + w, y, x + w, y + tr, tr);
+    ctx.lineTo(x + w, y + h - br); ctx.arcTo(x + w, y + h, x + w - br, y + h, br);
+    ctx.lineTo(x + bl, y + h); ctx.arcTo(x, y + h, x, y + h - bl, bl);
+    ctx.lineTo(x, y + tl); ctx.arcTo(x, y, x + tl, y, tl);
+    ctx.closePath();
+}
+
+// 행사가별 콜/풋 GEX — maxVal 계산과 막대 그리기가 같은 식을 쓰도록 통일
+function _gStrikeGex(s) {
+    let c = s.call_gex_m, p = s.put_gex_m;
+    if (!_gIsNum(c)) {
+        if (_gIsNum(s.abs_gex_m) && _gIsNum(s.net_gex_m)) c = Math.max(0, (s.abs_gex_m + s.net_gex_m) / 2);
+        else if (_gIsNum(s.net_gex_m)) c = Math.max(0, s.net_gex_m);
+        else c = 0;
+    }
+    if (!_gIsNum(p)) {
+        if (_gIsNum(s.abs_gex_m) && _gIsNum(s.net_gex_m)) p = Math.max(0, (s.abs_gex_m - s.net_gex_m) / 2);
+        else if (_gIsNum(s.net_gex_m)) p = Math.max(0, -s.net_gex_m);
+        else p = 0;
+    }
+    return { c, p };
+}
+
+// Y축 상한 nice number (1/2/2.5/5/10 × 10^n) — 100단위 올림으로 막대가 납작해지는 것 방지
+function _gNiceMax(raw) {
+    if (!_gIsNum(raw) || raw <= 0) return 10;
+    const exp = Math.floor(Math.log10(raw));
+    const base = Math.pow(10, exp);
+    const f = raw / base;
+    const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+    return nice * base;
+}
+function _gFmtAxis(v) {
+    const a = Math.abs(v);
+    const s = a >= 100 ? String(Math.round(v)) : String(Math.round(v * 10) / 10);
+    return s;
+}
+
+// 가격 → x 좌표: 막대 중심 배치와 같은 좌표계, 비균일 행사가 간격은 구간별 보간
+function _gPriceToX(strikes, padX, stepX, px) {
+    const n = strikes.length;
+    if (!n || !_gIsNum(px)) return null;
+    const center = (i) => padX + (i + 0.5) * stepX;
+    if (n === 1) return center(0);
+    if (px <= strikes[0].strike) {
+        const k0 = strikes[0].strike, k1 = strikes[1].strike;
+        if (k1 === k0) return center(0);
+        return center(0) + (px - k0) / (k1 - k0) * stepX;
+    }
+    if (px >= strikes[n - 1].strike) {
+        const k0 = strikes[n - 2].strike, k1 = strikes[n - 1].strike;
+        if (k1 === k0) return center(n - 1);
+        return center(n - 1) + (px - k1) / (k1 - k0) * stepX;
+    }
+    for (let i = 0; i < n - 1; i++) {
+        const k0 = strikes[i].strike, k1 = strikes[i + 1].strike;
+        if (px >= k0 && px <= k1) {
+            if (k1 === k0) return center(i);
+            return center(i) + (px - k0) / (k1 - k0) * stepX;
+        }
+    }
+    return null;
+}
 
 // ─────────────────────────────────────────────────────────────
 // 0DTE GEX 대칭 막대 그래프 렌더링 엔진
 // ─────────────────────────────────────────────────────────────
 function drawGexBarChart() {
-    const canvas = $('gex-chart-canvas');
+    const canvas = _g$('gex-chart-canvas');
     if (!canvas || !currentGexData || !currentGexData.by_strike || !currentGexData.by_strike.length) return;
 
     const ctx = canvas.getContext('2d');
@@ -23,20 +108,27 @@ function drawGexBarChart() {
     const h = rect.height;
     const padTop = 38;
     const padBottom = 40;
-    const padX = 64;
     const drawH = h - padTop - padBottom;
     const midY = padTop + drawH / 2;
 
     const strikes = [...currentGexData.by_strike].sort((a, b) => a.strike - b.strike);
-    
-    let maxVal = 10;
+
+    let rawMax = 0;
     strikes.forEach(s => {
-        const cGex = s.call_gex_m ?? Math.max(0, (s.net_gex_m || 0));
-        const pGex = s.put_gex_m ?? Math.abs(Math.min(0, (s.net_gex_m || 0)));
-        if (cGex > maxVal) maxVal = cGex;
-        if (pGex > maxVal) maxVal = pGex;
+        const { c, p } = _gStrikeGex(s);
+        if (c > rawMax) rawMax = c;
+        if (p > rawMax) rawMax = p;
     });
-    maxVal = Math.ceil((maxVal * 1.15) / 100) * 100;
+    const maxVal = _gNiceMax(Math.max(rawMax * 1.15, 1));
+
+    // Y축 라벨 폭에 맞춘 동적 여백 (4~5자리 라벨 잘림 방지)
+    ctx.font = 'bold 12px monospace';
+    const yLabelW = Math.max(
+        ctx.measureText(`+${_gFmtAxis(maxVal)}M`).width,
+        ctx.measureText(`-${_gFmtAxis(maxVal)}M`).width
+    );
+    const padX = Math.ceil(yLabelW) + 24;
+    const plotRight = w - 16;
 
     ctx.clearRect(0, 0, w, h);
 
@@ -55,17 +147,17 @@ function drawGexBarChart() {
         ctx.setLineDash(gl.val === 0 ? [] : [4, 4]);
         ctx.beginPath();
         ctx.moveTo(padX - 10, gl.y);
-        ctx.lineTo(w - 16, gl.y);
+        ctx.lineTo(plotRight, gl.y);
         ctx.stroke();
 
         ctx.font = 'bold 12px monospace';
         ctx.textAlign = 'right';
         if (gl.val > 0) {
             ctx.fillStyle = '#34d399';
-            ctx.fillText(`+${gl.val}M`, padX - 14, gl.y + 4);
+            ctx.fillText(`+${_gFmtAxis(gl.val)}M`, padX - 14, gl.y + 4);
         } else if (gl.val < 0) {
             ctx.fillStyle = '#fb7185';
-            ctx.fillText(`${gl.val}M`, padX - 14, gl.y + 4);
+            ctx.fillText(`-${_gFmtAxis(Math.abs(gl.val))}M`, padX - 14, gl.y + 4);
         } else {
             ctx.fillStyle = '#f8fafc';
             ctx.fillText('0', padX - 14, gl.y + 4);
@@ -74,14 +166,20 @@ function drawGexBarChart() {
     ctx.setLineDash([]);
 
     // 2. 동적 막대 너비 렌더링
-    const stepX = (w - padX - 16) / strikes.length;
-    const barWidth = Math.max(16, Math.min(48, stepX * 0.65));
+    const stepX = (plotRight - padX) / strikes.length;
+    chartStepX = stepX;
+    const barWidth = Math.max(4, Math.min(48, stepX * 0.65));
     chartBars = [];
+
+    // 모바일 X축 라벨: 폭이 부족하면 간격을 두고 표시 (핀 행사가는 항상 표시)
+    const xFontPx = stepX < 26 ? 10 : 12;
+    ctx.font = `bold ${xFontPx}px monospace`;
+    const strikeLabelW = Math.max(...strikes.map(s => ctx.measureText(String(s.strike)).width), 1);
+    const labelEvery = Math.max(1, Math.ceil((strikeLabelW + 4) / stepX));
 
     strikes.forEach((s, idx) => {
         const x = padX + (idx + 0.5) * stepX;
-        const cGex = s.call_gex_m ?? Math.max(0, ((s.abs_gex_m + s.net_gex_m) / 2) || 0);
-        const pGex = s.put_gex_m ?? Math.max(0, ((s.abs_gex_m - s.net_gex_m) / 2) || 0);
+        const { c: cGex, p: pGex } = _gStrikeGex(s);
 
         const callBarH = (cGex / maxVal) * (drawH / 2);
         const putBarH = (pGex / maxVal) * (drawH / 2);
@@ -89,34 +187,35 @@ function drawGexBarChart() {
         if (callBarH > 1) {
             ctx.fillStyle = '#10b981';
             ctx.beginPath();
-            ctx.roundRect(x - barWidth / 2, midY - callBarH, barWidth, callBarH, [4, 4, 0, 0]);
+            _gRoundRect(ctx, x - barWidth / 2, midY - callBarH, barWidth, callBarH, [4, 4, 0, 0]);
             ctx.fill();
         }
 
         if (putBarH > 1) {
             ctx.fillStyle = '#f43f5e';
             ctx.beginPath();
-            ctx.roundRect(x - barWidth / 2, midY, barWidth, putBarH, [0, 0, 4, 4]);
+            _gRoundRect(ctx, x - barWidth / 2, midY, barWidth, putBarH, [0, 0, 4, 4]);
             ctx.fill();
         }
 
         const isPin = currentGexData.abs_pin_strike && Math.abs(currentGexData.abs_pin_strike - s.strike) < 2;
-        ctx.font = isPin ? 'bold 13px monospace' : 'bold 12px monospace';
         ctx.textAlign = 'center';
-
         if (isPin) {
+            ctx.font = `bold ${xFontPx + 1}px monospace`;
+            const pinW = ctx.measureText(String(s.strike)).width + 12;
             ctx.fillStyle = '#312e81';
             ctx.strokeStyle = '#818cf8';
             ctx.lineWidth = 1.5;
             ctx.beginPath();
-            ctx.roundRect(x - 22, h - padBottom + 6, 44, 20, 5);
+            _gRoundRect(ctx, x - pinW / 2, h - padBottom + 6, pinW, 20, 5);
             ctx.fill();
             ctx.stroke();
             ctx.fillStyle = '#e0e7ff';
-            ctx.fillText(s.strike.toString(), x, h - padBottom + 20);
-        } else {
+            ctx.fillText(String(s.strike), x, h - padBottom + 20);
+        } else if (idx % labelEvery === 0) {
+            ctx.font = `bold ${xFontPx}px monospace`;
             ctx.fillStyle = '#f1f5f9';
-            ctx.fillText(s.strike.toString(), x, h - padBottom + 19);
+            ctx.fillText(String(s.strike), x, h - padBottom + 19);
         }
 
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.6)';
@@ -129,14 +228,14 @@ function drawGexBarChart() {
         chartBars.push({ x, barWidth, strikeData: s, cGex, pGex });
     });
 
-    // 3. 현재 지수 수직선 및 상단 배지
-    if (currentSpotPrice && strikes.length >= 2) {
-        const minK = strikes[0].strike;
-        const maxK = strikes[strikes.length - 1].strike;
-        if (currentSpotPrice >= minK && currentSpotPrice <= maxK) {
-            const spotPct = (currentSpotPrice - minK) / (maxK - minK);
-            const spotX = padX + spotPct * (w - padX - 16);
+    const minK = strikes[0].strike;
+    const maxK = strikes[strikes.length - 1].strike;
 
+    // 3. 현재 지수 수직선 및 상단 배지 (막대 중심 좌표계와 동일한 변환)
+    if (_gIsNum(currentSpotPrice) && strikes.length >= 2
+        && currentSpotPrice >= minK && currentSpotPrice <= maxK) {
+        const spotX = _gPriceToX(strikes, padX, stepX, currentSpotPrice);
+        if (spotX !== null) {
             ctx.strokeStyle = '#818cf8';
             ctx.lineWidth = 1.5;
             ctx.setLineDash([4, 3]);
@@ -146,28 +245,25 @@ function drawGexBarChart() {
             ctx.stroke();
             ctx.setLineDash([]);
 
-            const badgeTxt = currentSpotPrice.toFixed(2);
+            const badgeTxt = currentSpotPrice.toFixed(1);
             ctx.font = 'bold 12px monospace';
             const txtW = ctx.measureText(badgeTxt).width + 12;
+            const badgeX = Math.max(txtW / 2 + 2, Math.min(w - txtW / 2 - 2, spotX));
             ctx.fillStyle = '#312e81';
             ctx.strokeStyle = '#a5b4fc';
             ctx.lineWidth = 1.5;
             ctx.beginPath();
-            ctx.roundRect(spotX - txtW / 2, 6, txtW, 20, 4);
+            _gRoundRect(ctx, badgeX - txtW / 2, 6, txtW, 20, 4);
             ctx.fill();
             ctx.stroke();
             ctx.fillStyle = '#ffffff';
             ctx.textAlign = 'center';
-            ctx.fillText(badgeTxt, spotX, 20);
+            ctx.fillText(badgeTxt, badgeX, 20);
         }
     }
 
-    // 4. 지지/저항 레벨 수직선 (2026-11-10) — 야간 ES 고/저 + 전일 고/저/종가
-    // 현물선과 같은 선형 보간 (minK~maxK 범위 안에 있는 레벨만 표시)
-    // 라벨은 배경 pill + 행 교대로 그려서 겹침/막대 가림 방지 (2026-11-10 수정)
+    // 4. 지지/저항 레벨 수직선 — 야간 ES 고/저 + 전일 고/저/종가
     if (currentLevels && strikes.length >= 2) {
-        const minK = strikes[0].strike;
-        const maxK = strikes[strikes.length - 1].strike;
         const levelDefs = [
             { key: 'overnight_high', label: '야간고', color: '#f59e0b', dash: [6, 3] },
             { key: 'overnight_low', label: '야간저', color: '#f59e0b', dash: [6, 3] },
@@ -178,9 +274,9 @@ function drawGexBarChart() {
         const labelSpots = [];
         levelDefs.forEach(ld => {
             const px = currentLevels[ld.key];
-            if (typeof px !== 'number' || !isFinite(px)) return;
-            if (px < minK || px > maxK) return;
-            const lx = padX + ((px - minK) / (maxK - minK)) * (w - padX - 16);
+            if (!_gIsNum(px) || px < minK || px > maxK) return;
+            const lx = _gPriceToX(strikes, padX, stepX, px);
+            if (lx === null) return;
             ctx.strokeStyle = ld.color;
             ctx.lineWidth = 1.5;
             ctx.setLineDash(ld.dash);
@@ -191,24 +287,25 @@ function drawGexBarChart() {
             ctx.setLineDash([]);
             labelSpots.push({ x: lx, label: ld.label, color: ld.color });
         });
-        // 라벨: x순 정렬 후 가까운 라벨은 아래 행으로 (배경 pill로 막대 위에서도 읽히게)
+        // 라벨: x순 정렬, 이전 라벨 폭까지 고려해 겹치지 않는 첫 행에 배치 (행 수 동적 확장)
         labelSpots.sort((a, b) => a.x - b.x);
         ctx.font = 'bold 10px monospace';
-        const lastX = [-Infinity, -Infinity];
+        const rowRight = [];  // 행별 마지막 라벨의 오른쪽 끝
         labelSpots.forEach(s => {
             const tw = ctx.measureText(s.label).width;
-            let row = 0;
-            if (s.x - lastX[0] < tw + 14) row = 1;
-            if (row === 1 && s.x - lastX[1] < tw + 14) row = 0;
+            const half = tw / 2 + 4;
+            const cx = Math.max(padX + half, Math.min(plotRight - half, s.x));
+            let row = rowRight.findIndex(r => cx - half >= r + 6);
+            if (row === -1) { row = rowRight.length; rowRight.push(-Infinity); }
             const ly = 42 + row * 18;
             ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
             ctx.beginPath();
-            ctx.roundRect(s.x - tw / 2 - 4, ly - 11, tw + 8, 14, 4);
+            _gRoundRect(ctx, cx - half, ly - 11, tw + 8, 14, 4);
             ctx.fill();
             ctx.fillStyle = s.color;
             ctx.textAlign = 'center';
-            ctx.fillText(s.label, s.x, ly);
-            lastX[row] = s.x;
+            ctx.fillText(s.label, cx, ly);
+            rowRight[row] = cx + half;
         });
     }
 }
@@ -217,8 +314,8 @@ function drawGexBarChart() {
 // 인터랙티브 툴팁 이벤트
 // ─────────────────────────────────────────────────────────────
 function initChartInteraction() {
-    const canvas = $('gex-chart-canvas');
-    const tt = $('gex-chart-tooltip');
+    const canvas = _g$('gex-chart-canvas');
+    const tt = _g$('gex-chart-tooltip');
     if (!canvas || !tt) return;
 
     function handlePointer(clientX, clientY) {
@@ -237,28 +334,33 @@ function initChartInteraction() {
             }
         });
 
-        if (closest && minDiff < 36) {
+        const radius = Math.max(24, chartStepX / 2);
+        if (closest && minDiff <= radius) {
             const s = closest.strikeData;
-            setText('tt-strike', `${s.strike} Strike`);
-            const netVal = s.net_gex_m || (closest.cGex - closest.pGex);
-            const netEl = $('tt-net');
+            _gSetText('tt-strike', `${s.strike} Strike`);
+            const netVal = _gIsNum(s.net_gex_m) ? s.net_gex_m : (closest.cGex - closest.pGex);
+            const netEl = _g$('tt-net');
             if (netEl) {
                 netEl.innerText = `${netVal > 0 ? '+' : ''}${netVal.toFixed(1)}M`;
                 netEl.className = `font-bold ${netVal >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
             }
-            setText('tt-calls', `+${closest.cGex.toFixed(1)}M`);
-            setText('tt-puts', `-${closest.pGex.toFixed(1)}M`);
-            setText('tt-abs', `${(s.abs_gex_m || (closest.cGex + closest.pGex)).toFixed(1)}M`);
-            setText('tt-call-oi', (s.call_oi || 0).toLocaleString());
-            setText('tt-put-oi', (s.put_oi || 0).toLocaleString());
-            setText('tt-call-vol', (s.call_vol || 0).toLocaleString());
-            setText('tt-put-vol', (s.put_vol || 0).toLocaleString());
+            _gSetText('tt-calls', `+${closest.cGex.toFixed(1)}M`);
+            _gSetText('tt-puts', `-${closest.pGex.toFixed(1)}M`);
+            const absVal = _gIsNum(s.abs_gex_m) ? s.abs_gex_m : (closest.cGex + closest.pGex);
+            _gSetText('tt-abs', `${absVal.toFixed(1)}M`);
+            _gSetText('tt-call-oi', (s.call_oi ?? 0).toLocaleString());
+            _gSetText('tt-put-oi', (s.put_oi ?? 0).toLocaleString());
+            _gSetText('tt-call-vol', (s.call_vol ?? 0).toLocaleString());
+            _gSetText('tt-put-vol', (s.put_vol ?? 0).toLocaleString());
 
             tt.classList.remove('hidden');
+            const ttW = 190, ttH = 190;
             let ttLeft = closest.x + 16;
-            if (ttLeft + 190 > rect.width) ttLeft = closest.x - 200;
-            let ttTop = Math.max(10, mouseY - 70);
-            if (ttTop + 190 > rect.height) ttTop = rect.height - 195;
+            if (ttLeft + ttW > rect.width) ttLeft = closest.x - ttW - 10;
+            ttLeft = Math.max(4, Math.min(Math.max(4, rect.width - ttW - 4), ttLeft));
+            let ttTop = mouseY - 70;
+            if (ttTop + ttH > rect.height) ttTop = rect.height - ttH - 4;
+            ttTop = Math.max(4, Math.min(Math.max(4, rect.height - ttH - 4), ttTop));
 
             tt.style.left = `${ttLeft}px`;
             tt.style.top = `${ttTop}px`;
@@ -269,97 +371,242 @@ function initChartInteraction() {
 
     canvas.addEventListener('mousemove', (e) => handlePointer(e.clientX, e.clientY));
     canvas.addEventListener('mouseleave', () => tt.classList.add('hidden'));
+    canvas.addEventListener('touchstart', (e) => {
+        if (e.touches.length > 0) handlePointer(e.touches[0].clientX, e.touches[0].clientY);
+    }, { passive: true });
     canvas.addEventListener('touchmove', (e) => {
         if (e.touches.length > 0) handlePointer(e.touches[0].clientX, e.touches[0].clientY);
     }, { passive: true });
     canvas.addEventListener('touchend', () => tt.classList.add('hidden'));
-    window.addEventListener('resize', drawGexBarChart);
+    canvas.addEventListener('touchcancel', () => tt.classList.add('hidden'));
+    window.addEventListener('resize', () => {
+        tt.classList.add('hidden');
+        drawGexBarChart();
+    });
 }
 
 document.addEventListener('DOMContentLoaded', initChartInteraction);
 
 // ─────────────────────────────────────────────────────────────
+// NYSE 캘린더 (백엔드 v5 규칙과 동일: 공휴일 규칙 + 조기폐장 규칙)
+// 날짜는 {y, m, d} (m 1~12)로 다룬다
+// ─────────────────────────────────────────────────────────────
+function _gDateKey(y, m, d) { return y * 10000 + m * 100 + d; }
+function _gWeekday(y, m, d) { return new Date(Date.UTC(y, m - 1, d)).getUTCDay(); }  // 0=일
+function _gAddDays(y, m, d, n) {
+    const t = new Date(Date.UTC(y, m - 1, d + n));
+    return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() };
+}
+function _gNthWeekday(y, m, weekday, n) {
+    const offset = (weekday - _gWeekday(y, m, 1) + 7) % 7;
+    return { y, m, d: 1 + offset + 7 * (n - 1) };
+}
+function _gLastWeekday(y, m, weekday) {
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return { y, m, d: last - ((_gWeekday(y, m, last) - weekday + 7) % 7) };
+}
+function _gObserved(y, m, d) {
+    const wd = _gWeekday(y, m, d);
+    if (wd === 6) return _gAddDays(y, m, d, -1);  // 토 → 금
+    if (wd === 0) return _gAddDays(y, m, d, 1);   // 일 → 월
+    return { y, m, d };
+}
+function _gGoodFriday(y) {
+    const a = y % 19, b = Math.floor(y / 100), c = y % 100;
+    const d = Math.floor(b / 4), e = b % 4;
+    const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+    const h = (19 * a + b - d - g + 15) % 30;
+    const i = Math.floor(c / 4), k = c % 4;
+    const l = (32 + 2 * e + 2 * i - h - k) % 7;
+    const m = Math.floor((a + 11 * h + 22 * l) / 451);
+    const month = Math.floor((h + l - 7 * m + 114) / 31);
+    const day = ((h + l - 7 * m + 114) % 31) + 1;
+    return _gAddDays(y, month, day, -2);
+}
+function _gMarketHolidays(y) {
+    const list = [
+        _gObserved(y, 1, 1), _gNthWeekday(y, 1, 1, 3), _gNthWeekday(y, 2, 1, 3),
+        _gGoodFriday(y), _gLastWeekday(y, 5, 1), _gObserved(y, 6, 19),
+        _gObserved(y, 7, 4), _gNthWeekday(y, 9, 1, 1), _gNthWeekday(y, 11, 4, 4),
+        _gObserved(y, 12, 25), _gObserved(y + 1, 1, 1),
+    ];
+    return new Set(list.map(t => _gDateKey(t.y, t.m, t.d)));
+}
+function _gIsHoliday(y, m, d) {
+    const key = _gDateKey(y, m, d);
+    return _gMarketHolidays(y).has(key) || _gMarketHolidays(y - 1).has(key);
+}
+function _gIsTradingDay(y, m, d) {
+    const wd = _gWeekday(y, m, d);
+    return wd >= 1 && wd <= 5 && !_gIsHoliday(y, m, d);
+}
+// 정규장 마감 시각(분): 조기폐장 13:00=780, 평소 16:00=960 (백엔드 _market_close_min과 동일)
+function _gCloseMin(y, m, d) {
+    if (_gIsHoliday(y, m, d)) return 960;
+    const thanks = _gNthWeekday(y, 11, 4, 4);
+    const afterThanks = _gAddDays(thanks.y, thanks.m, thanks.d, 1);
+    const early = new Set([
+        _gDateKey(afterThanks.y, afterThanks.m, afterThanks.d),
+    ]);
+    if (_gWeekday(y, 12, 24) >= 1 && _gWeekday(y, 12, 24) <= 5) early.add(_gDateKey(y, 12, 24));
+    if (_gWeekday(y, 7, 3) >= 1 && _gWeekday(y, 7, 3) <= 5) early.add(_gDateKey(y, 7, 3));
+    return early.has(_gDateKey(y, m, d)) ? 780 : 960;
+}
 
-// 만기까지 카운트다운 (8) — ET 기준 당일 16:00, 마감 후/주말이면 다음 거래일
-function expiryCountdownText() {
+// ET 벽시계 → epoch ms (Intl 기반, toLocaleString 재파싱 DST 오차 방지)
+const _gEtFmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+function _gEtParts(ms) {
+    const parts = {};
+    _gEtFmt.formatToParts(new Date(ms)).forEach(p => { parts[p.type] = p.value; });
+    return {
+        y: +parts.year, m: +parts.month, d: +parts.day,
+        H: (+parts.hour) % 24, M: +parts.minute, S: +parts.second,
+    };
+}
+function _gEtEpoch(y, m, d, H, M) {
+    let guess = Date.UTC(y, m - 1, d, H, M, 0);
+    for (let i = 0; i < 3; i++) {
+        const p = _gEtParts(guess);
+        const asUtc = Date.UTC(p.y, p.m - 1, p.d, p.H, p.M, p.S);
+        const diff = Date.UTC(y, m - 1, d, H, M, 0) - asUtc;
+        if (diff === 0) break;
+        guess += diff;
+    }
+    return guess;
+}
+
+// 만기까지 카운트다운 — 실제 만기일(g.expiration)과 NYSE 마감 시각 기준
+function expiryCountdownText(expiration, nowMs) {
     try {
-        const etNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
-        const target = new Date(etNow);
-        target.setHours(16, 0, 0, 0);
-        if (etNow >= target || etNow.getDay() === 0 || etNow.getDay() === 6) {
-            do { target.setDate(target.getDate() + 1); } while (target.getDay() === 0 || target.getDay() === 6);
+        const now = (typeof nowMs === 'number') ? nowMs : Date.now();
+        const et = _gEtParts(now);
+        let target = null;
+        const mExp = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiration || '');
+        if (mExp) {
+            target = { y: +mExp[1], m: +mExp[2], d: +mExp[3] };
+        } else {
+            // 만기일 정보 없으면 다음 거래일 마감
+            let cur = { y: et.y, m: et.m, d: et.d };
+            for (let i = 0; i < 14; i++) {
+                if (_gIsTradingDay(cur.y, cur.m, cur.d)) {
+                    const closeMs = _gEtEpoch(cur.y, cur.m, cur.d,
+                        Math.floor(_gCloseMin(cur.y, cur.m, cur.d) / 60),
+                        _gCloseMin(cur.y, cur.m, cur.d) % 60);
+                    if (closeMs > now) { target = cur; break; }
+                }
+                cur = _gAddDays(cur.y, cur.m, cur.d, 1);
+            }
+            if (!target) return '';
         }
-        const diffMs = target - etNow;
+        const closeMin = _gCloseMin(target.y, target.m, target.d);
+        const targetMs = _gEtEpoch(target.y, target.m, target.d,
+            Math.floor(closeMin / 60), closeMin % 60);
+        const diffMs = targetMs - now;
         if (diffMs <= 0) return '';
         const h = Math.floor(diffMs / 3600000), m = Math.floor((diffMs % 3600000) / 60000);
-        const dayLbl = target.getDate() !== etNow.getDate() ? `(${(target.getMonth() + 1)}/${target.getDate()}) ` : '';
+        const dayLbl = (target.y !== et.y || target.m !== et.m || target.d !== et.d)
+            ? `(${target.m}/${target.d}) ` : '';
         return `⏳ 만기까지 ${dayLbl}${h}시간 ${m}분`;
     } catch (e) { return ''; }
 }
 
+// EM 바 마커 표시/숨김을 상태에 맞게 명시 (잔류·영구 숨김 방지)
+function _gSetMarker(id, show, leftPct) {
+    const el = _g$(id);
+    if (!el) return;
+    if (show) {
+        el.style.display = (id === 'marker-current') ? '' : 'block';
+        if (typeof leftPct === 'number') el.style.left = `${leftPct}%`;
+    } else {
+        el.style.display = 'none';
+    }
+}
+function _gClearEmBar() {
+    const emBar = _g$('em-range-bar');
+    if (emBar) emBar.style.width = '0%';
+    ['marker-current', 'marker-put-line', 'marker-call-line', 'marker-flip-line']
+        .forEach(id => _gSetMarker(id, false));
+    _gSetText('scale-min', '--'); _gSetText('scale-max', '--');
+    _gSetText('em-low-val', '--'); _gSetText('em-high-val', '--');
+    _gSetText('marker-current-val', '--');
+}
+function _gClearChart() {
+    chartBars = [];
+    chartStepX = 0;
+    const cv = _g$('gex-chart-canvas');
+    if (cv) { const cx = cv.getContext('2d'); if (cx) cx.clearRect(0, 0, cv.width, cv.height); }
+    const tt = _g$('gex-chart-tooltip');
+    if (tt) tt.classList.add('hidden');
+}
+
 function renderGex(g, _spot, levels) {
-    const note = $('gex-note');
+    const note = _g$('gex-note');
     if (!g || !g.available) {
-        setText('gex-source', NA); setText('gex-meta', NA); setText('gex-em', NA);
-        setText('gex-put-wall', NA); setText('gex-flip', NA); setText('gex-call-wall', NA);
-        setText('gex-abs-pin', NA); setText('gex-max-pain', NA);
-        const _sk = $('gex-oi-skew'); if (_sk) _sk.classList.add('hidden');
+        _gSetText('gex-source', _gNA); _gSetText('gex-meta', _gNA); _gSetText('gex-em', _gNA);
+        _gSetText('gex-put-wall', _gNA); _gSetText('gex-flip', _gNA); _gSetText('gex-call-wall', _gNA);
+        _gSetText('gex-abs-pin', _gNA); _gSetText('gex-max-pain', _gNA);
+        ['gex-oi-skew', 'gex-put-call', 'gex-levels', 'gex-regime'].forEach(id => {
+            const el = _g$(id); if (el) el.classList.add('hidden');
+        });
         if (note) { note.classList.remove('hidden'); note.innerText = (g && g.reason) || 'GEX 데이터를 불러올 수 없습니다.'; }
         // stale 방지: 이전 세션의 차트·마커·배너를 모두 초기화 (어제의 월을 오늘로 오판 방지)
         currentGexData = null;
         currentSpotPrice = null;
         currentLevels = null;
-        chartBars = [];
-        const _cv = $('gex-chart-canvas');
-        if (_cv) { const _cx = _cv.getContext('2d'); if (_cx) _cx.clearRect(0, 0, _cv.width, _cv.height); }
-        const _rg = $('gex-regime'); if (_rg) _rg.classList.add('hidden');
-        const _em = $('em-range-bar'); if (_em) _em.style.width = '0%';
-        ['marker-current', 'marker-put-line', 'marker-call-line', 'marker-flip-line'].forEach(id => {
-            const _m = $(id); if (_m) _m.style.display = 'none';
-        });
+        _gClearChart();
+        _gClearEmBar();
         return;
     }
     if (note) note.classList.add('hidden');
     currentGexData = g;
-    currentSpotPrice = isNum(g.spot) ? g.spot : (isNum(g.gamma_flip) ? g.gamma_flip : null);
+    // 실시간 spot 우선 (GEX 응답은 60초 캐시). gamma_flip을 현재가로 오용하지 않는다.
+    currentSpotPrice = _gIsNum(_spot) ? _spot : (_gIsNum(g.spot) ? g.spot : null);
     currentLevels = (levels && typeof levels === 'object') ? levels : null;
 
-    setText('gex-source', srcShort(g.source));
+    _gSetText('gex-source', _gSrcShort(g.source));
     const dte = (typeof g.dte_days === 'number') ? g.dte_days : (g.is_0dte ? 0 : 1);
     const dteLabel = dte <= 0 ? '0DTE 당일 만기' : (dte + 'DTE');
-    setText('gex-meta', `${g.expiration || ''} (${dteLabel}) · 행사가 ${g.strike_count || 0}개 · ${expiryCountdownText()}` + (g.gamma_source_note ? ` · ${g.gamma_source_note}` : ''));
-    setText('gex-em', g.expected_move || NA);
+    _gSetText('gex-meta', `${g.expiration || ''} (${dteLabel}) · 행사가 ${g.strike_count || 0}개 · ${expiryCountdownText(g.expiration)}` + (g.gamma_source_note ? ` · ${g.gamma_source_note}` : ''));
+    _gSetText('gex-em', g.expected_move || _gNA);
     // 월까지 거리 (현재가 대비 ±Npt) — 트레이더 암산 제거
     const wallDist = (w) => {
-        if (!isNum(w) || !isNum(currentSpotPrice)) return '';
+        if (!_gIsNum(w) || !_gIsNum(currentSpotPrice)) return '';
         const d = w - currentSpotPrice;
         return ` (${d >= 0 ? '+' : ''}${d.toFixed(1)}pt)`;
     };
-    setText('gex-put-wall', isNum(g.put_wall) ? fmt(g.put_wall, 1) + wallDist(g.put_wall) : NA);
-    setText('gex-flip', isNum(g.gamma_flip) ? fmt(g.gamma_flip, 1) + wallDist(g.gamma_flip) : NA);
-    setText('gex-call-wall', isNum(g.call_wall) ? fmt(g.call_wall, 1) + wallDist(g.call_wall) : NA);
+    _gSetText('gex-put-wall', _gIsNum(g.put_wall) ? _gFmt(g.put_wall, 1) + wallDist(g.put_wall) : _gNA);
+    _gSetText('gex-flip', _gIsNum(g.gamma_flip)
+        ? _gFmt(g.gamma_flip, 1) + wallDist(g.gamma_flip)
+        : (_gNA + (g.gamma_flip_note ? ` (${g.gamma_flip_note})` : '')));
+    _gSetText('gex-call-wall', _gIsNum(g.call_wall) ? _gFmt(g.call_wall, 1) + wallDist(g.call_wall) : _gNA);
 
-    const pinText = isNum(g.abs_pin_strike) ? `${fmt(g.abs_pin_strike, 0)} (${g.abs_pin_val}M$)` : NA;
-    setText('gex-abs-pin', pinText);
+    const pinText = _gIsNum(g.abs_pin_strike)
+        ? `${_gFmt(g.abs_pin_strike, 0)}${_gIsNum(g.abs_pin_val) ? ` (${g.abs_pin_val}M$)` : ''}`
+        : _gNA;
+    _gSetText('gex-abs-pin', pinText);
     // Max Pain 표시 (10)
-    setText('gex-max-pain', isNum(g.max_pain) ? fmt(g.max_pain, 1) + wallDist(g.max_pain) : NA);
+    _gSetText('gex-max-pain', _gIsNum(g.max_pain) ? _gFmt(g.max_pain, 1) + wallDist(g.max_pain) : _gNA);
 
     // OI Skew 미니바 (9) — 콜/풋 OI 쏠림으로 포지셔닝 편향 표시
     const skew = g.oi_skew;
-    const skewBox = $('gex-oi-skew');
-    if (skewBox && skew) {
-        const cOI = (skew.call_oi_at_or_above_spot || 0) + (skew.call_oi_below_spot || 0);
-        const pOI = (skew.put_oi_at_or_above_spot || 0) + (skew.put_oi_below_spot || 0);
+    const skewBox = _g$('gex-oi-skew');
+    if (skewBox) {
+        const cOI = skew ? ((skew.call_oi_at_or_above_spot || 0) + (skew.call_oi_below_spot || 0)) : 0;
+        const pOI = skew ? ((skew.put_oi_at_or_above_spot || 0) + (skew.put_oi_below_spot || 0)) : 0;
         const tot = cOI + pOI;
-        if (tot > 0) {
+        if (skew && tot > 0) {
             skewBox.classList.remove('hidden');
             const cPct = Math.round(cOI / tot * 100), pPct = 100 - cPct;
-            $('gex-oi-skew-callbar').style.width = cPct + '%';
-            $('gex-oi-skew-putbar').style.width = pPct + '%';
-            setText('gex-oi-skew-callpct', cPct + '%');
-            setText('gex-oi-skew-putpct', pPct + '%');
+            const cb = _g$('gex-oi-skew-callbar'); if (cb) cb.style.width = cPct + '%';
+            const pb = _g$('gex-oi-skew-putbar'); if (pb) pb.style.width = pPct + '%';
+            _gSetText('gex-oi-skew-callpct', cPct + '%');
+            _gSetText('gex-oi-skew-putpct', pPct + '%');
             const bias = cPct >= 58 ? 'CALL 쏠림' : (pPct >= 58 ? 'PUT 쏠림' : '균형');
-            const biasEl = $('gex-oi-skew-label');
+            const biasEl = _g$('gex-oi-skew-label');
             if (biasEl) { biasEl.innerText = bias; biasEl.style.color = cPct >= 58 ? '#6ee7b7' : (pPct >= 58 ? '#fda4af' : '#94a3b8'); }
         } else {
             skewBox.classList.add('hidden');
@@ -368,79 +615,83 @@ function renderGex(g, _spot, levels) {
 
     // 풋/콜 비율 (2026-11-09) — 현물 ±12% 밴드 내 거래량/OI 기준, 1.0 초과면 풋 우세
     const pc = g.put_call;
-    const pcBox = $('gex-put-call');
-    if (pcBox && pc) {
-        const vr = pc.vol_ratio, or = pc.oi_ratio;
-        if (isNum(vr) || isNum(or)) {
+    const pcBox = _g$('gex-put-call');
+    if (pcBox) {
+        const vr = pc ? pc.vol_ratio : null, or = pc ? pc.oi_ratio : null;
+        if (pc && (_gIsNum(vr) || _gIsNum(or))) {
             pcBox.classList.remove('hidden');
-            setText('gex-pc-vol', isNum(vr) ? vr.toFixed(2) : NA);
-            setText('gex-pc-oi', isNum(or) ? or.toFixed(2) : NA);
-            const volEl = $('gex-pc-vol');
-            if (volEl && isNum(vr)) volEl.style.color = vr >= 1.2 ? '#fda4af' : (vr <= 0.7 ? '#6ee7b7' : '#e2e8f0');
+            _gSetText('gex-pc-vol', _gIsNum(vr) ? vr.toFixed(2) : _gNA);
+            _gSetText('gex-pc-oi', _gIsNum(or) ? or.toFixed(2) : _gNA);
+            const volEl = _g$('gex-pc-vol');
+            if (volEl && _gIsNum(vr)) volEl.style.color = vr >= 1.2 ? '#fda4af' : (vr <= 0.7 ? '#6ee7b7' : '#e2e8f0');
         } else {
             pcBox.classList.add('hidden');
         }
     }
 
     // 지지/저항 레벨 (2026-11-10) — 야간 ES 고/저 + 전일 고/저/종가 (현재가 대비 거리 표시)
-    const lvBox = $('gex-levels');
+    const lvBox = _g$('gex-levels');
     if (lvBox) {
         const lv = currentLevels;
-        const hasLv = lv && lv.available && (isNum(lv.overnight_high) || isNum(lv.overnight_low) ||
-            isNum(lv.prev_high) || isNum(lv.prev_low) || isNum(lv.prev_close));
+        const hasLv = lv && lv.available && (_gIsNum(lv.overnight_high) || _gIsNum(lv.overnight_low) ||
+            _gIsNum(lv.prev_high) || _gIsNum(lv.prev_low) || _gIsNum(lv.prev_close));
         if (hasLv) {
             lvBox.classList.remove('hidden');
             const lvDist = (v) => {
-                if (!isNum(v) || !isNum(currentSpotPrice)) return '';
+                if (!_gIsNum(v) || !_gIsNum(currentSpotPrice)) return '';
                 const d = v - currentSpotPrice;
-                return ` (${d >= 0 ? '+' : ''}${d.toFixed(1)})`;
+                return ` (${d >= 0 ? '+' : ''}${d.toFixed(1)}pt)`;
             };
-            setText('lv-on-hi', isNum(lv.overnight_high) ? fmt(lv.overnight_high, 1) + lvDist(lv.overnight_high) : NA);
-            setText('lv-on-lo', isNum(lv.overnight_low) ? fmt(lv.overnight_low, 1) + lvDist(lv.overnight_low) : NA);
-            setText('lv-prev-hi', isNum(lv.prev_high) ? fmt(lv.prev_high, 1) + lvDist(lv.prev_high) : NA);
-            setText('lv-prev-lo', isNum(lv.prev_low) ? fmt(lv.prev_low, 1) + lvDist(lv.prev_low) : NA);
-            setText('lv-prev-cl', isNum(lv.prev_close) ? fmt(lv.prev_close, 1) + lvDist(lv.prev_close) : NA);
+            _gSetText('lv-on-hi', _gIsNum(lv.overnight_high) ? _gFmt(lv.overnight_high, 1) + lvDist(lv.overnight_high) : _gNA);
+            _gSetText('lv-on-lo', _gIsNum(lv.overnight_low) ? _gFmt(lv.overnight_low, 1) + lvDist(lv.overnight_low) : _gNA);
+            _gSetText('lv-prev-hi', _gIsNum(lv.prev_high) ? _gFmt(lv.prev_high, 1) + lvDist(lv.prev_high) : _gNA);
+            _gSetText('lv-prev-lo', _gIsNum(lv.prev_low) ? _gFmt(lv.prev_low, 1) + lvDist(lv.prev_low) : _gNA);
+            _gSetText('lv-prev-cl', _gIsNum(lv.prev_close) ? _gFmt(lv.prev_close, 1) + lvDist(lv.prev_close) : _gNA);
         } else {
             lvBox.classList.add('hidden');
         }
     }
 
-    const regime = $('gex-regime');
-    if (regime && g.regime_text) {
-        regime.classList.remove('hidden');
-        regime.innerText = `Net GEX: ${g.net_gex || '--'} · ${g.regime_text}`;
+    const regime = _g$('gex-regime');
+    if (regime) {
+        if (g.regime_text) {
+            regime.classList.remove('hidden');
+            regime.innerText = `Net GEX: ${g.net_gex || '--'} · ${g.regime_text}`;
+        } else {
+            regime.classList.add('hidden');
+        }
     }
 
-    // EM Bar & Marker
+    // EM Bar & Marker — 상태에 맞게 표시/숨김 명시 (null 월·플립 잔류, 현재가 마커 영구 숨김 방지)
     const spot = currentSpotPrice;
-    const em = isNum(g.em_pt) ? g.em_pt : null;
-    if (spot && em) {
+    const em = _gIsNum(g.em_pt) ? g.em_pt : null;
+    if (_gIsNum(spot) && em) {
         const minScale = spot - em * 2.2, maxScale = spot + em * 2.2;
-        setText('scale-min', minScale.toFixed(0));
-        setText('scale-max', maxScale.toFixed(0));
-        setText('em-low-val', (spot - em).toFixed(1));
-        setText('em-high-val', (spot + em).toFixed(1));
+        _gSetText('scale-min', minScale.toFixed(0));
+        _gSetText('scale-max', maxScale.toFixed(0));
+        _gSetText('em-low-val', (spot - em).toFixed(1));
+        _gSetText('em-high-val', (spot + em).toFixed(1));
         const pct = (v) => Math.max(0, Math.min(100, ((v - minScale) / (maxScale - minScale)) * 100));
-        
-        const emBar = $('em-range-bar');
+
+        const emBar = _g$('em-range-bar');
         if (emBar) {
             const left = pct(spot - em), right = pct(spot + em);
             emBar.style.left = `${left}%`;
             emBar.style.width = `${right - left}%`;
         }
-        const curM = $('marker-current');
-        if (curM) { curM.style.left = `${pct(spot)}%`; setText('marker-current-val', spot.toFixed(1)); }
-        const pLine = $('marker-put-line'), cLine =$('marker-call-line');
-        if (pLine && isNum(g.put_wall)) { pLine.style.display = 'block'; pLine.style.left = `${pct(g.put_wall)}%`; }
-        if (cLine && isNum(g.call_wall)) { cLine.style.display = 'block'; cLine.style.left = `${pct(g.call_wall)}%`; }
+        _gSetMarker('marker-current', true, pct(spot));
+        _gSetText('marker-current-val', spot.toFixed(1));
+        _gSetMarker('marker-put-line', _gIsNum(g.put_wall), _gIsNum(g.put_wall) ? pct(g.put_wall) : undefined);
+        _gSetMarker('marker-call-line', _gIsNum(g.call_wall), _gIsNum(g.call_wall) ? pct(g.call_wall) : undefined);
+        _gSetMarker('marker-flip-line', _gIsNum(g.gamma_flip), _gIsNum(g.gamma_flip) ? pct(g.gamma_flip) : undefined);
+    } else {
+        _gClearEmBar();
     }
 
-    // 상시 노출 렌더링
+    // 차트: 데이터 없으면 이전 막대·툴팁 초기화
     if (g.by_strike && g.by_strike.length) {
         drawGexBarChart();
+    } else {
+        _gClearChart();
     }
-
 }
-
-// ─────────────────────────────────────────────────────────────
-
