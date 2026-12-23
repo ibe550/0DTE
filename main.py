@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v14"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v14 2026-12-23 (ES 1분봉 5일치 통합·BVC O(n)·compare_digest 비ASCII·헤드라인 네거티브 캐시·quotes/leader 데드라인·토큰 Lua -1/0·베이시스 날짜 정렬·AM 체인 차단)
+DASHBOARD_VERSION = "dashboard-v16"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v16 2026-12-23 (예산 소진 즉시 폴백·ES 세션일 절단·prev_close 기준일 정렬·IV Rank 당일 캐시·BVC 분산 절대 하한·헤드라인 오류 TTL/single-flight·early 판정 기준 통일)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -1480,6 +1480,17 @@ def get_schwab_token(force_refresh=False):
                 _kv_cur = kv_get(KV_KEY_ACCESS)
                 _kv_exp_raw = kv_get(KV_KEY_ACCESS_EXP)
                 _kv_exp = num(_kv_exp_raw) if _kv_exp_raw is not KV_ERROR else None
+                if (_kv_cur is not KV_ERROR and _kv_cur and _kv_cur == token
+                        and not _token_is_dead(_kv_cur)
+                        and _kv_exp and time.time() < _kv_exp - 30):
+                    # KV 현행 토큰이 우리 토큰과 같다 — 다른 인스턴스가 같은
+                    # 토큰을 더 큰 exp로 먼저 저장해 CAS만 거절된 경우다.
+                    # 로컬을 비우고 에러를 내지 말고 그대로 반환한다.
+                    with _TOKEN_LOCK:
+                        if not _token_is_dead(_kv_cur):
+                            _TOKEN["value"] = _kv_cur
+                            _TOKEN["exp"] = _kv_exp - 30
+                    return _kv_cur, "연결됨 (공유 캐시)"
                 if (_kv_cur is not KV_ERROR and _kv_cur and _kv_cur != token
                         and not _token_is_dead(_kv_cur)
                         and _kv_exp and time.time() < _kv_exp - 30):
@@ -1488,7 +1499,16 @@ def get_schwab_token(force_refresh=False):
                             _TOKEN["value"] = _kv_cur
                             _TOKEN["exp"] = _kv_exp - 30
                     return _kv_cur, "연결됨 (공유 캐시)"
-                logger.warning("schwab token save rejected by Lua CAS (newer token exists)")
+                # 교체할 현행 토큰을 못 구했으면 구토큰을 반환하지 않는다 —
+                # 더 새 토큰이 존재한다는 건 이 토큰이 이미 밀려났다는 뜻이라
+                # 호출부가 401을 맞고, 로컬에 남으면 다음 폴링도 같은 토큰을
+                # 재사용한다. 비워서 다음 호출이 KV 현행 토큰을 다시 읽게 한다.
+                with _TOKEN_LOCK:
+                    if _TOKEN["value"] == token:
+                        _TOKEN["value"] = None
+                        _TOKEN["exp"] = 0.0
+                logger.warning("schwab token save rejected by Lua CAS (newer token exists) - not returning stale token")
+                return None, "Schwab 토큰 교체됨 (재조회 필요)"
         if not all(oks):
             msg += " (KV 저장 실패 — 재인증 필요할 수 있음)"
             logger.error("schwab token KV save failed oks=%s", oks)
@@ -1813,22 +1833,54 @@ def _compute_levels(spx_p, es_p, spy_1h_candles, es_10m_candles, ratio, now_et, 
     except Exception:
         logger.debug("suppressed exception at line 1370", exc_info=True)
     # 전일 RTH 고/저/종가 (SPY 1h, RTH 정렬 슬롯 09:30~16:00)
+    # 기준일 정렬: 마감 후·저녁에는 야간 세션이 오늘 밤으로 넘어가고
+    # spx_prev_close도 당일 종가로 롤링되므로, prev 고/저도 방금 닫힌
+    # 오늘 세션을 가리켜야 한다 (d < today 고정이면 16:00~자정 사이
+    # overnight/prev_close는 오늘, prev 고/저만 어제로 하루 어긋난다).
+    # 장중·장전에는 직전 거래일이 기준이라 진행 중 오늘 봉은 제외된다.
+    _lv_anchor_day = None
+    _lv_anchor_close = None   # 기준일 SPY 종가×비율
+    _lv_prior_close = None    # 그 직전 세션 SPY 종가×비율
     try:
         if spy_1h_candles and ratio:
             by_date = _spy_by_date
             today = now_et.date()
-            priors = sorted(d for d in by_date if d < today)
+            _mins_lv = now_et.hour * 60 + now_et.minute
+            if (today.weekday() < 5 and not _is_market_holiday(today)
+                    and _mins_lv >= _market_close_min(today)):
+                _anchor_day = today
+            else:
+                _anchor_day = today - timedelta(days=1)
+                while _anchor_day.weekday() >= 5 or _is_market_holiday(_anchor_day):
+                    _anchor_day -= timedelta(days=1)
+            priors = sorted(d for d in by_date if d <= _anchor_day)
             if priors:
                 pb = by_date[priors[-1]]
+                _lv_anchor_day = priors[-1]
+                _lv_anchor_close = pb[-1]["c"] * ratio
+                if len(priors) >= 2:
+                    _lv_prior_close = by_date[priors[-2]][-1]["c"] * ratio
                 out["prev_high"] = round(max(c["h"] for c in pb) * ratio, 1)
                 out["prev_low"] = round(min(c["l"] for c in pb) * ratio, 1)
-                out["prev_close"] = round(pb[-1]["c"] * ratio, 1)
+                out["prev_close"] = round(_lv_anchor_close, 1)
     except Exception:
         logger.debug("suppressed exception at line 1388", exc_info=True)
-    # 전종은 Schwab $SPX 호가의 전일 종가를 우선 사용 (SPY × 비율은 근사 오차로 폴백만)
+    # 전종은 Schwab $SPX 호가의 전일 종가를 우선 사용 (SPY × 비율은 근사 오차로 폴백만).
+    # 단 마감 후 기준일이 오늘로 넘어간 구간에서는 Schwab closePrice가
+    # 당일 종가로 롤링됐는지 알 수 없다. 아직 전일 값이면 prev_high/low
+    # (오늘)와 prev_close(어제)가 하루 어긋난다. 기준일·직전일 SPY 종가
+    # 근사 중 어느 쪽에 가까운지로 롤링 여부를 판정해, 기준일에 맞을
+    # 때만 덮어쓴다 (판정 불가면 SPY 근사를 유지해 기준일을 맞춘다).
     _spc = num(spx_prev_close)
     if _spc:
-        out["prev_close"] = round(_spc, 1)
+        _mins_lv2 = now_et.hour * 60 + now_et.minute
+        _after_close_lv = (now_et.weekday() < 5 and not _is_market_holiday(now_et)
+                           and _mins_lv2 >= _market_close_min(now_et))
+        if not _after_close_lv or _lv_anchor_day != now_et.date():
+            out["prev_close"] = round(_spc, 1)
+        elif _lv_anchor_close is not None and _lv_prior_close is not None:
+            if abs(_spc - _lv_anchor_close) <= abs(_spc - _lv_prior_close):
+                out["prev_close"] = round(_spc, 1)
     out["available"] = any(v is not None for k, v in out.items() if k != "available")
     return out
 
@@ -2016,7 +2068,15 @@ def get_all_quotes(token):
             cand_queries = [(k, y) for k in fut_keys for y in _yahoo_fut_candidates(k, now)]
             refs = {}
             if cand_queries:
-                futs = {(k, y): _ext_submit(_yahoo_contract_ref, y) for k, y in cand_queries}
+                # 신선한 캐시(TTL 300초)는 제출 없이 쓴다 — 히트인데도
+                # 풀에 올리면 워커·세마포어 슬롯만 잠깐 점유한다.
+                futs = {}
+                for k, y in cand_queries:
+                    _hit = _cache_peek(f"yahoo-contract:{y}", max_age=300)
+                    if _hit is not None:
+                        refs.setdefault(k, []).append(_hit)
+                    else:
+                        futs[(k, y)] = _ext_submit(_yahoo_contract_ref, y)
                 for (k, _y), f in futs.items():
                     refs.setdefault(k, []).append(_y_wait(f))
             for k in fut_keys:
@@ -2033,8 +2093,10 @@ def get_all_quotes(token):
                     # 월물 후보 전부 실패 시 기존 근월물 기준가로 폴백.
                     # 동기 호출이라 잔여 예산 안에서만 기다리고, 모자라면
                     # 캐시에 있는 값만 쓴다 (백그라운드가 채우면 다음 폴링 반영).
-                    _pf = _ext_submit(_yahoo_prev_ref, YAHOO_FUTURES[k])
-                    best_prev = _y_wait(_pf)
+                    best_prev = _cache_peek(f"yahoo-prev:{YAHOO_FUTURES[k]}", max_age=300)
+                    if best_prev is None:
+                        _pf = _ext_submit(_yahoo_prev_ref, YAHOO_FUTURES[k])
+                        best_prev = _y_wait(_pf)
                     if best_prev is None:
                         best_prev = _cache_peek(f"yahoo-prev:{YAHOO_FUTURES[k]}", max_age=3000)
                 if best_prev:
@@ -2145,6 +2207,10 @@ def fetch_speaker_headline(speaker_key, deadline=None):
         return None
 
     if deadline is not None:
+        # 신선한 캐시는 제출 없이 반환 (히트 시 풀 점유 방지)
+        _hit = _cache_peek(f"fed_news:{speaker_key}", max_age=180)
+        if _hit is not None:
+            return _hit
         # 잔여가 0.6초뿐이어도 cached() 동기 계산(RSS 3.5초·single-flight
         # 대기 8초)이 그대로 실행돼 예산을 넘긴다. 풀에 올려 잔여 시간만
         # 기다리고, 작업은 백그라운드에서 캐시를 채워 다음 폴링에 반영한다.
@@ -2562,9 +2628,18 @@ def _build_overnight(now_et, es_price, deadline=None):
         # ±1%인 날 헤드라인 10개 제출이 ext 풀을 포화시키는 것 방지.
         _cand.sort(key=lambda x: abs(x[2]["pct"]), reverse=True)
         _cand = _cand[:6]
-        _hfuts = {sym: _cached_or_submit(f"leader_hl:{sym}", 600,
-                                         lambda s=sym, n=[name]: _leader_headline(s, n, "12h"))
-                  for sym, name, _q in _cand}
+        # 헤드라인은 _HL_CACHE(네거티브 포함)를 직접 선확인한다. 바깥
+        # cached("leader_hl:...") 래퍼는 None을 저장하지 못해 뉴스 없는
+        # 종목은 _cache_peek가 매번 실패하고 폴링마다 풀에 제출됐다.
+        _hfuts = {}
+        for sym, name, _q in _cand:
+            _hit, _val = _leader_headline_peek(sym, "12h")
+            if _hit:
+                _hfuts[sym] = ("val", _val)
+            elif _remain() <= 0.2:
+                _hfuts[sym] = ("val", None)
+            else:
+                _hfuts[sym] = ("fut", _ext_submit(_leader_headline, sym, [name], "12h"))
         for sym, name, q in _cand:
             hl = _resolve(_hfuts.get(sym))
             if hl:
@@ -2877,6 +2952,8 @@ def _yahoo_leader(sym, premarket=False):
 _HL_CACHE = {}  # (sym, window, max_age_h) -> (만료시각, 헤드라인 또는 None)
 _HL_CACHE_LOCK = threading.Lock()
 _HL_CACHE_TTL = 600.0
+_HL_ERR_TTL = 90.0   # 조회 오류는 '뉴스 없음'과 분리해 짧게만 캐시
+_HL_KEY_LOCKS = {}   # single-flight: 같은 키 동시 미스 시 RSS 1회만
 
 
 def _leader_headline(sym, names, window="2h", max_age_h=12):
@@ -2888,14 +2965,33 @@ def _leader_headline(sym, names, window="2h", max_age_h=12):
     _ck = (sym, window, max_age_h)
     with _HL_CACHE_LOCK:
         _hit = _HL_CACHE.get(_ck)
+        _klock = _HL_KEY_LOCKS.setdefault(_ck, threading.Lock())
     if _hit and time.time() < _hit[0]:
         return _hit[1]
-    _res = _leader_headline_fetch(sym, names, window, max_age_h)
+    # single-flight: 키별 락 안에서 캐시를 재확인해 동시 미스가 같은
+    # 종목 RSS를 중복 호출하지 않게 한다 (대기자는 리더 결과를 공유).
+    with _klock:
+        with _HL_CACHE_LOCK:
+            _hit = _HL_CACHE.get(_ck)
+        if _hit and time.time() < _hit[0]:
+            return _hit[1]
+        _res, _is_err = _leader_headline_fetch(sym, names, window, max_age_h)
+        with _HL_CACHE_LOCK:
+            while len(_HL_CACHE) > 64:
+                _HL_CACHE.pop(next(iter(_HL_CACHE)))
+            _HL_CACHE[_ck] = (time.time() + (_HL_ERR_TTL if _is_err else _HL_CACHE_TTL), _res)
+        return _res
+
+
+def _leader_headline_peek(sym, window="2h", max_age_h=12):
+    """네거티브 캐시 포함 선확인. (히트 여부, 값) — 히트인데 None이면
+    '뉴스 없음'이 캐시된 상태라 제출 자체가 낭비다. 바깥 cached()
+    래퍼는 None을 저장하지 못해 이 구분을 못 한다."""
     with _HL_CACHE_LOCK:
-        if len(_HL_CACHE) > 64:
-            _HL_CACHE.clear()
-        _HL_CACHE[_ck] = (time.time() + _HL_CACHE_TTL, _res)
-    return _res
+        _hit = _HL_CACHE.get((sym, window, max_age_h))
+    if _hit and time.time() < _hit[0]:
+        return True, _hit[1]
+    return False, None
 
 
 def _leader_headline_fetch(sym, names, window="2h", max_age_h=12):
@@ -2906,7 +3002,7 @@ def _leader_headline_fetch(sym, names, window="2h", max_age_h=12):
         url = f"https://news.google.com/rss/search?q=({q})+when:{window}&hl=en-US&gl=US&ceid=US:en"
         r = requests.get(url, headers=HEADERS, timeout=4.0)
         if r.status_code != 200:
-            return None
+            return None, True
         root = ET_xml.fromstring(r.text)
         now_ts = time.time()
         for it in root.findall(".//item"):
@@ -2931,11 +3027,11 @@ def _leader_headline_fetch(sym, names, window="2h", max_age_h=12):
             if age_h is not None and age_h > max_age_h:
                 continue
             return {"title": title, "source": source.strip(),
-                    "age_h": round(age_h, 1) if age_h is not None else None}
-        return None
+                    "age_h": round(age_h, 1) if age_h is not None else None}, False
+        return None, False
     except Exception:
         logger.exception("leader headline fetch failed: %s", sym)
-        return None
+        return None, True
 
 
 
@@ -3012,7 +3108,9 @@ def _check_leader_news(spx_p, now_et):
                 continue
             # 헤드라인도 데드라인 안에서만 기다린다 (네거티브/긍정 캐시
             # 히트면 즉시 반환, 미스면 풀에서 백그라운드로 채워짐)
-            hl = _wait(_ext_submit(_leader_headline, sym, [name], "24h"))
+            _hit, hl = _leader_headline_peek(sym, "24h")
+            if not _hit:
+                hl = _wait(_ext_submit(_leader_headline, sym, [name], "24h"))
             if not hl:
                 continue
             claim_val = secrets_lib.token_hex(8)
@@ -3052,15 +3150,48 @@ def _opex_info(target_date):
 
 
 def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
-    if deadline is not None and time.time() > deadline - 0.5:
-        # 예산 소진: f_cal/f_news가 타임아웃된 직후 같은 조회를 동기로
-        # 재호출하면 외부 지연이 그대로 얹힌다. 캐시에 있는 것만 쓴다
-        # (백그라운드 작업이 캐시를 채우면 다음 폴링에서 반영).
-        events = _cache_peek("econ_events_data", max_age=1800 * 10)
-        flash_news = _cache_peek("flash_market_news", max_age=1800) or []
-    else:
-        events = cached("econ_events_data", 1800, fetch_global_econ_calendar)
-        flash_news = fetch_flash_market_news()
+    def _econ_fetch(key, ttl, fn, stale_age):
+        # deadline이 있으면 잔여 시간 안에서만 기다린다. 잔여 0.6초에
+        # cached() 동기 계산(외부 조회·single-flight 대기 최대 8초)을
+        # 그대로 실행하면 요청 예산을 넘긴다 — 풀에 올려 잔여만 기다리고
+        # 작업은 백그라운드에서 캐시를 채워 다음 폴링에 반영한다.
+        hit = _cache_peek(key, max_age=ttl)
+        if hit is not None:
+            return hit
+        if deadline is None:
+            return cached(key, ttl, fn)
+        remain = deadline - time.time()
+        if remain <= 0.5:
+            return _cache_peek(key, max_age=stale_age)
+        fut = _ext_submit(cached, key, ttl, fn)
+        if fut:
+            try:
+                val = fut.result(timeout=remain)
+                if val is not None:
+                    return val
+            except Exception:
+                pass
+        return _cache_peek(key, max_age=stale_age)
+
+    events = _econ_fetch("econ_events_data", 1800, fetch_global_econ_calendar, 1800 * 10)
+    # fetch_flash_market_news는 내부에서 cached("flash_market_news")를
+    # 쓰므로 바깥에서 같은 키로 또 감싸면 single-flight 자기 대기가 된다.
+    # 선확인 후 미스면 함수 자체를 풀에 올려 잔여 시간만 기다린다.
+    flash_news = _cache_peek("flash_market_news", max_age=180)
+    if flash_news is None:
+        if deadline is None:
+            flash_news = fetch_flash_market_news()
+        elif deadline - time.time() > 0.5:
+            _ff = _ext_submit(fetch_flash_market_news)
+            try:
+                flash_news = _ff.result(timeout=deadline - time.time()) if _ff else None
+            except Exception:
+                flash_news = None
+            if flash_news is None:
+                flash_news = _cache_peek("flash_market_news", max_age=1800)
+        else:
+            flash_news = _cache_peek("flash_market_news", max_age=1800)
+    flash_news = flash_news or []
     now_ts = now_et.timestamp()
     if not events:
         return {"items": [], "flash_news": flash_news, "source": "N/A", "error": "경제 캘린더 조회 실패"}
@@ -3301,6 +3432,12 @@ def apply_bvc(candles, window=60):
     _w_sum = 0.0
     _w_sumsq = 0.0
     for i, c in enumerate(candles):
+        if i and i % 512 == 0 and _win:
+            # 슬라이딩 합/제곱합의 반올림 잔차 누적 방지: 주기적으로
+            # 윈도우에서 정확히 재합산한다 (fsum). 큰 변동 봉이 빠져나간
+            # 뒤 횡보가 이어지면 잔차만으로 var가 미세 양수가 될 수 있다.
+            _w_sum = math.fsum(x for _k, x in _win)
+            _w_sumsq = math.fsum(x * x for _k, x in _win)
         d = deltas[i]
         if d is not None and not gap[i]:
             _win.append((i, d))
@@ -3321,7 +3458,14 @@ def apply_bvc(candles, window=60):
             _n = len(_win)
             mean = _w_sum / _n
             var = _w_sumsq / _n - mean * mean
-            if var > 0:
+            # 상대 임계치: 실제 분산이 0(동일 delta 반복)인데 슬라이딩
+            # 잔차로 var가 1e-16 수준 양수가 되면 d/sqrt(var)가 폭발해
+            # CLV 폴백 대신 0.05/0.95 극단 비율이 된다. 규모 대비
+            # 무시할 수준이면 분산 0으로 보고 폴백으로 보낸다.
+            # 절대 하한도 같이 둔다: d==0 봉만 남으면 _w_sumsq/_n 자체가
+            # 잔차 R이 되어 상대 임계 var > 1e-10*R을 통과할 수 있다.
+            # σ 1e-5pt 미만은 틱(SPY 0.01/ES 0.25) 대비 분산 0과 같다.
+            if var > max(1e-10, 1e-10 * (_w_sumsq / _n + mean * mean)):
                 ratio = _norm_cdf(d / math.sqrt(var))
 
         if ratio is None:
@@ -3375,23 +3519,57 @@ def _get_base_raw(token, ssym, freq):
     return cached(f"base_raw:{ssym}:{freq}", 5, load)
 
 
+_BVC_MEMO = {}  # (ssym, freq, days, fetched_at) -> BVC 적용 완료 리스트
+_BVC_MEMO_LOCK = threading.Lock()
+
+
 def get_base_candles(token, ssym, freq, days):
     raw = _get_base_raw(token, ssym, freq)
     if not raw:
         return None
     fetched_at, cs = raw
+    # BVC 공유: 1h·30m·10m이 같은 5일치 원본을 쓰는데 호출마다
+    # apply_bvc를 다시 돌리던 낭비 제거. 같은 원본(fetched_at 동일)에
+    # 대한 결과만 공유하고, 반환은 복사본이라 호출부 변형이 새지 않는다.
+    _mk = (ssym, freq, days, fetched_at)
+    with _BVC_MEMO_LOCK:
+        _memo = _BVC_MEMO.get(_mk)
+    if _memo is not None:
+        return [dict(c) for c in _memo] or None
     if days and days < _BASE_DAYS:
-        # Schwab period=days(달력일) 범위와 같게 조회 시각 기준으로 자른다.
+        # Schwab period=days는 달력 48시간이 아니라 최근 days 거래일을
+        # 돌려준다. 초 단위로 자르면 월요일 장전(금요일 세션이 48시간
+        # 밖)·주말·연휴 구간에서 직전 세션이 통째로 사라진다. 원본에
+        # 실제로 존재하는 세션일 목록의 최근 days일치만 남긴다.
+        # 선물(/ES 등)은 CME 세션 기준: 18:00 ET 이후 봉은 다음 거래일
+        # 세션 소속이다. 달력 날짜로 묶으면 일요일 저녁 봉이 독립된
+        # 하루를 차지해 days=2에서 금요일 RTH가 잘리고, 월요일 휴장일·
+        # 장 시작 직전에 get_rth_session이 빈 리스트를 돌려준다.
+        # 주식은 시간외(18~20시)도 같은 날짜 소속이라 달력 날짜 그대로.
         # 자른 뒤 BVC를 적용해야 기존 days=2 조회와 σ 윈도우가 동일하다
         # (5일치 전체에 BVC를 먼저 적용하면 절단 머리 부분 분류가 달라진다).
-        _cut = fetched_at - days * 86400
-        cs = [dict(c) for c in cs if c["t"] >= _cut]
+        _is_fut = bool(ssym) and ssym.startswith("/")
+        _sess_dates = []
+        for c in cs:
+            _dt = datetime.fromtimestamp(c["t"], ET)
+            _sd = _dt.date()
+            if _is_fut and _dt.hour >= 18:
+                _sd += timedelta(days=1)
+            _sess_dates.append(_sd)
+        _keep = set(sorted(set(_sess_dates))[-days:])
+        cs = [dict(c) for c, _sd in zip(cs, _sess_dates) if _sd in _keep]
     else:
         cs = [dict(c) for c in cs]
     if not cs:
         return None
     apply_bvc(cs)  # BVC 매수/매도 분류 (기존 위크-바디 휴리스틱 대체)
-    return cs
+    with _BVC_MEMO_LOCK:
+        _BVC_MEMO[_mk] = cs
+        # 상한 초과 시 전체 clear하면 현재 활성 항목까지 비워져 다음
+        # 폴링이 BVC를 전부 다시 돌린다. 오래된 것부터 퇴출한다.
+        while len(_BVC_MEMO) > 32:
+            _BVC_MEMO.pop(next(iter(_BVC_MEMO)))
+    return [dict(c) for c in cs]
 
 
 def get_candles(token, inst, tf):
@@ -4934,6 +5112,7 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
                 continue
 
     # 현재 세그먼트 표시 정보 + 실시간 신호
+    _disp_seg = None
     last_i = len(bars5) - 1
     if seg["dir"]:
         out["seg_dir"] = "up" if seg["dir"] > 0 else "down"
@@ -5103,12 +5282,17 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
             "sig_count": out["sig_count"], "sig_total": out["sig_total"],
             "at": _hm(_last_bar_end),
         }
-    if out["state"] in ("hold", "watch") and seg["dir"] and seg["defense"] is not None \
-            and abs(seg["ext"] - seg["start_px"]) >= 10 and last_i - seg["start_i"] >= 6 and _fresh_bar:
-        ds = 1 if seg["dir"] > 0 else -1
+    # new_early 판정도 표시(out["defense"])와 같은 직전 상태(_disp_seg)
+    # 기준으로 — 갱신 후 seg를 쓰면 장대 양방향 봉에서 화면 방어선과
+    # 조기 경보 판정선이 순간 어긋난다.
+    _early_seg = _disp_seg if (_disp_seg and _disp_seg.get("dir") == seg["dir"]
+                               and _disp_seg.get("start_i") == seg["start_i"]) else seg
+    if out["state"] in ("hold", "watch") and _early_seg["dir"] and _early_seg["defense"] is not None \
+            and abs(_early_seg["ext"] - _early_seg["start_px"]) >= 10 and last_i - _early_seg["start_i"] >= 6 and _fresh_bar:
+        ds = 1 if _early_seg["dir"] > 0 else -1
         _b5 = bars5[-1]
-        _def_break = (_b5["c"] - seg["defense"]) * ds < 0
-        _vwap_opp = (not seg["vwap_ok"]) or bool(_b5["vwap"] and (_b5["c"] - _b5["vwap"]) * ds < 0)
+        _def_break = (_b5["c"] - _early_seg["defense"]) * ds < 0
+        _vwap_opp = (not _early_seg["vwap_ok"]) or bool(_b5["vwap"] and (_b5["c"] - _b5["vwap"]) * ds < 0)
         if _def_break and _vwap_opp:
             out["new_early"] = {
                 "seg_from": out["seg_from"], "seg_dir": out["seg_dir"],
@@ -5454,6 +5638,10 @@ def refresh_token_cron(request: Request):
     return {"status": "ok" if token else "error", "message": msg}
 
 
+_IV_RANK_CACHE = (None, None)  # (날짜, hist) 당일 메모리 캐시
+_IV_RANK_LOCK = threading.Lock()
+
+
 def _get_iv_rank(vix_q, now_et):
     """IV Rank = (현재 VIX - 1년 최저) / (1년 최고 - 1년 최저) * 100.
     히스토리는 JSON blob 1개로 관리해 KV 호출을 1~2회로 제한 (365회 순차 조회 금지).
@@ -5465,6 +5653,23 @@ def _get_iv_rank(vix_q, now_et):
         if not vix or vix <= 0:
             return None
         today = now_et.strftime("%Y-%m-%d")
+        # 히스토리는 하루 1회만 추가되는데 당일 캐시가 없어 part=quotes·
+        # full 폴링마다 KV 읽기가 발생했다. 같은 날짜면 메모리 사본 사용.
+        global _IV_RANK_CACHE
+        with _IV_RANK_LOCK:
+            _cached_day, _cached_hist = _IV_RANK_CACHE
+        if _cached_day == today and _cached_hist is not None:
+            hist = list(_cached_hist)
+        else:
+            hist = None
+        if hist is not None:
+            vals = [v for _, v in hist if isinstance(v, (int, float)) and v > 0]
+            if len(vals) < 20:
+                return {"rank": None, "note": f"적립 중 ({len(vals)}/20일)"}
+            lo, hi = min(vals), max(vals)
+            rank = 0.0 if hi <= lo else round((vix - lo) / (hi - lo) * 100.0, 1)
+            return {"rank": rank, "vix": round(vix, 2), "lo": round(lo, 2),
+                    "hi": round(hi, 2), "days": len(vals)}
         hist = []
         raw = kv_get("ivrank:hist:v1")
         if raw is KV_ERROR:
@@ -5481,6 +5686,8 @@ def _get_iv_rank(vix_q, now_et):
             hist.append([today, round(vix, 2)])
             hist = hist[-400:]
             kv_set("ivrank:hist:v1", json.dumps(hist), ex_seconds=400 * 86400)
+        with _IV_RANK_LOCK:
+            _IV_RANK_CACHE = (today, list(hist))
         vals = [v for _, v in hist if isinstance(v, (int, float)) and v > 0]
         if len(vals) < 20:
             return {"rank": None, "note": f"적립 중 ({len(vals)}/20일)"}
@@ -5810,9 +6017,21 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
     RESP_BUDGET = 8.5
 
     def _safe_result(fut, fallback=None, label="section"):
+        # 예산 소진 뒤에도 Future마다 최소 0.5초씩 기다리면 남은 섹션
+        # 9~11개 × 0.5초가 얹혀 Vercel 10초 제한을 넘긴다. remain<=0이면
+        # 이미 끝난 것만 회수하고 나머지는 즉시 fallback으로 넘긴다.
+        remain = RESP_BUDGET - (time.time() - t0)
+        if remain <= 0:
+            if fut.done() and not fut.cancelled():
+                try:
+                    return fut.result()
+                except Exception:
+                    logger.warning("market-data section failure: %s", label)
+            else:
+                logger.warning("market-data budget exhausted, section skipped: %s", label)
+            return fallback
         try:
-            remain = RESP_BUDGET - (time.time() - t0)
-            return fut.result(timeout=max(0.5, remain))
+            return fut.result(timeout=remain)
         except Exception:
             logger.warning("market-data section timeout/failure: %s", label)
             return fallback
