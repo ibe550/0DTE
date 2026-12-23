@@ -1347,12 +1347,9 @@ SCHWAB_QUOTES = OrderedDict([
     ("es", "/ES"),
     ("wti", "/CL"),
     ("brent", "/BZ"),
-    ("uso", "USO"),
-    ("mag7", "MAGS"),
-    ("yield-3m", "$IRX"),
-    ("yield-10y", "$TNX"),
-    ("yield-30y", "$TYX"),
 ])
+# MAGS·USO·미 국채 금리는 프론트(quotes.js)가 CNBC에서 직접 받으므로
+# 백엔드에서 조회하지 않는다 (중복 조회 제거, source_summary 카운트에서도 제외됨)
 
 # Schwab 에서 못 받았을 때만 사용하는 폴백
 YAHOO_FUTURES = OrderedDict([
@@ -1364,7 +1361,6 @@ YAHOO_FUTURES = OrderedDict([
 # 선물 월물별 Yahoo 심볼 접미사(거래소). 예: es 3월물 -> ESH27.CME
 YAHOO_FUT_EXCHANGE = {"es": "CME", "wti": "NYM", "brent": "NYM"}
 
-YIELD_SYMBOLS = ("$IRX", "$TNX", "$TYX")
 FUT_MONTH_CODES = "FGHJKMNQUVXZ"
 
 
@@ -1505,12 +1501,6 @@ def _quote_to_item(sym, label_sym, info):
     if not p:  # None 또는 0 이면 건너뜀 (0.00 표시 방지)
         return None
     prev, chg = q.get("closePrice"), q.get("netChange")
-    # Schwab 금리 지수($IRX/$TNX/$TYX)는 항상 10배 단위(예: 42.5 = 4.25%)로 옴.
-    # 예전엔 "값 > 20"일 때만 나눠서 금리가 2% 밑으로 내려가면 10배로 표시되는 버그가 있었음.
-    if sym in YIELD_SYMBOLS and num(p) is not None:
-        p = num(p) / 10.0
-        prev = (num(prev) / 10.0) if num(prev) is not None else None
-        chg = (num(chg) / 10.0) if num(chg) is not None else None
     return make_quote(p, prev, chg, f"{SRC_SCHWAB} ({label_sym})")
 
 
@@ -5334,15 +5324,8 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
             "vix": slim(quotes.get("vix")),
             "iv_rank": _get_iv_rank(quotes.get("vix"), now_et),
             "breadth": _compute_breadth(q_spy, quotes.get("rsp")),
-            "mag7": quotes.get("mag7"),
             "wti": quotes.get("wti"),
             "brent": quotes.get("brent"),
-            "uso": quotes.get("uso"),
-            "yields": {
-                "3m": quotes.get("yield-3m"),
-                "10y": quotes.get("yield-10y"),
-                "30y": quotes.get("yield-30y"),
-            },
         }
 
     r_key, c_key = normalize_tf(rsi_tf), normalize_tf(cvd_tf)
@@ -5605,17 +5588,10 @@ def get_market_data(request: Request, background_tasks: BackgroundTasks, rsi_tf:
         "iv_rank": iv_rank,
         "breadth": _compute_breadth(q_spy, quotes.get("rsp")),
         "levels": levels,
-        "mag7": quotes.get("mag7"),
         "econ_events": econ_events,
         "overnight": _build_overnight(now_et, (quotes.get("es") or {}).get("price")),
         "wti": quotes.get("wti"),
         "brent": quotes.get("brent"),
-        "uso": quotes.get("uso"),
-        "yields": {
-            "3m": quotes.get("yield-3m"),
-            "10y": quotes.get("yield-10y"),
-            "30y": quotes.get("yield-30y"),
-        },
         "volume_profile": vp,
         "gex": gex,
         "rsi": rsi,
