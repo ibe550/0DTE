@@ -22,7 +22,16 @@ const sgn = (v, d = 2) => (isNum(v) ? `${v > 0 ? '+' : ''}${v.toFixed(d)}` : NA)
 const srcShort = (s) => (!s ? NA : s.replace('Charles Schwab', 'Schwab').replace('Yahoo Finance', 'Yahoo'));
 
 function escapeHtml(s) {
+    if (s === null || s === undefined) return '';
     return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// AbortController 타임아웃 fetch (감사 S7). controller를 넘기면 호출부가 이전 요청을 직접 취소할 수 있다.
+function fetchWithTimeout(url, options, timeoutMs, controller) {
+    const ctrl = controller || new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs || 15000);
+    const opts = Object.assign({}, options || {}, { signal: ctrl.signal });
+    return fetch(url, opts).finally(() => clearTimeout(timer));
 }
 
 function updateClock() {
