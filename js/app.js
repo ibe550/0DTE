@@ -1,8 +1,13 @@
 const API_URL = 'https://0-dte-seven.vercel.app/api/market-data';
 const POLL_MS = 10000;
 const FULL_POLL_MS = 30000; // 분석(무거운 조회) 폴링 주기 — 시세 폴링과 분리
-const _fullState = { inFlight: false, seq: 0 };
-const _qState = { inFlight: false, seq: 0 };
+const _fullState = { inFlight: false, seq: 0, ctrl: null };
+const _qState = { inFlight: false, seq: 0, ctrl: null };
+// quotes(10초)/full(30초) 공통 렌더 순서 (감사 S7): 요청 시작 순번이 더 오래된 응답은
+// 늦게 도착해도 이미 그려진 신선한 시세를 덮지 않는다.
+let _reqStartSeq = 0;
+let _lastQuoteRenderSeq = 0;
+let _lastFullRenderSeq = 0;
 
 function toggleDetailEvidence() {
     const panel = $('detail-evidence-panel'), arrow = $('evidence-arrow'), txt =$('evidence-toggle-text');
@@ -51,7 +56,7 @@ function renderDirection(d) {
 
     const dot = { bull: 'bg-emerald-400', bear: 'bg-rose-400', flat: 'bg-slate-400', na: 'bg-slate-600' };
     const txt = { bull: 'text-emerald-400', bear: 'text-rose-400', flat: 'text-slate-300', na: 'text-slate-500' };
-    list.innerHTML = (d.evidence || []).map(e => `<div class="bg-slate-950 p-2 sm:p-2.5 rounded border border-slate-800 space-y-0.5"><div class="flex items-center space-x-1 font-bold ${txt[e.signal] || txt.na}"><span class="w-1.5 h-1.5 rounded-full ${dot[e.signal] || dot.na} inline-block"></span><span>${e.title}</span></div><div class="text-slate-300 pl-3">${e.text}</div></div>`).join('');
+    list.innerHTML = (d.evidence || []).map(e => `<div class="bg-slate-950 p-2 sm:p-2.5 rounded border border-slate-800 space-y-0.5"><div class="flex items-center space-x-1 font-bold ${txt[e.signal] || txt.na}"><span class="w-1.5 h-1.5 rounded-full ${dot[e.signal] || dot.na} inline-block"></span><span>${escapeHtml(e.title)}</span></div><div class="text-slate-300 pl-3">${escapeHtml(e.text)}</div></div>`).join('');
 }
 
 let _revPrevConfAt = undefined;
@@ -83,8 +88,8 @@ function renderPresence(p) {
     if (pop) {
         pop.innerHTML = p.users.map(u =>
             `<div class="flex items-center justify-between gap-3 py-0.5">
-                <span class="${u.online ? 'text-emerald-300 font-semibold' : 'text-slate-400'}">${u.online ? '🟢' : '⚪'} ${u.name}</span>
-                <span class="text-slate-500">${u.online ? '접속 중' : fmtAgo(u.ago_sec)}</span>
+                <span class="${u.online ? 'text-emerald-300 font-semibold' : 'text-slate-400'}">${u.online ? '🟢' : '⚪'} ${escapeHtml(u.name)}</span>
+                <span class="text-slate-500">${u.online ? '접속 중' : escapeHtml(fmtAgo(u.ago_sec))}</span>
             </div>`).join('');
     }
     if (!_presWired) {
@@ -121,10 +126,10 @@ function renderOvernight(o) {
     const hasData = o && ((o.asia && o.asia.length) || (o.europe && o.europe.length)
         || o.es_gap_pct != null || (o.events && o.events.length) || (o.leaders && o.leaders.length) || !!o.cause);
     if (!hasData) { el.classList.add('hidden'); return; }
-    const span = (items) => (items || []).map(x => {
+    const span = (items) => (items || []).filter(x => x && isNum(x.pct)).map(x => {
         const s = x.pct >= 0 ? '+' : '';
         const c = x.pct >= 0 ? 'text-emerald-400' : 'text-rose-400';
-        return `<span class="${c}">${x.name} ${s}${x.pct.toFixed(2)}%</span>`;
+        return `<span class="${c}">${escapeHtml(x.name)} ${s}${x.pct.toFixed(2)}%</span>`;
     }).join(' · ');
     $('overnight-asia').innerHTML = span(o.asia) ? ('아시아 ' + span(o.asia) + ' <span class="text-slate-600">|</span>') : '';
     $('overnight-europe').innerHTML = span(o.europe) ? ('유럽 ' + span(o.europe) + ' <span class="text-slate-600">|</span>') : '';
@@ -182,9 +187,9 @@ function renderReversal(r) {
     const b = B[r.state] || ['--', 'bg-slate-800 text-slate-300'];
     badge.innerText = b[0]; badge.className = `text-[10px] sm:text-xs font-black px-1.5 py-0.5 rounded ${b[1]}`;
     const chip = (label, v) => {
-        if (v === true) return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">✓ ${label}</span>`;
-        if (v === false) return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">✕ ${label}</span>`;
-        return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-slate-600 border border-dashed border-slate-800">… ${label}</span>`;
+        if (v === true) return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">✓ ${escapeHtml(label)}</span>`;
+        if (v === false) return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">✕ ${escapeHtml(label)}</span>`;
+        return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-slate-600 border border-dashed border-slate-800">… ${escapeHtml(label)}</span>`;
     };
     const s = r.signals || {};
     $('rev-sigs').innerHTML = chip('VWAP 반대 마감', s.vwap) + chip('구조 방어선 돌파', s.orr) + chip('CVD 반전', s.cvd);
@@ -218,7 +223,7 @@ function toggleVp() {
 function renderVpHist(vp) {
     const box = document.getElementById('vp-hist');
     if (!box) return;
-    const bins = vp && vp.bins ? vp.bins : [];
+    const bins = (vp && Array.isArray(vp.bins) ? vp.bins : []).filter(b => b && isNum(b.p) && isNum(b.v));
     if (!bins.length) { box.innerHTML = ''; return; }
     const maxV = Math.max.apply(null, bins.map(b => b.v));
     const poc = vp.poc, val = vp.val, vah = vp.vah;
@@ -247,17 +252,21 @@ async function fetchRealMarketData(force = false, part = 'full') {
     const isQ = part === 'quotes';
     const st = isQ ? _qState : _fullState;
     if (st.inFlight && !force) return;
+    if (st.inFlight && force && st.ctrl) st.ctrl.abort(); // 강제 재요청 시 이전 요청 취소
     st.inFlight = true;
     const mySeq = ++st.seq;
+    const startSeq = ++_reqStartSeq;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 30000); // 30초 여유 확보
+    st.ctrl = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), isQ ? 20000 : 30000);
 
     try {
         const headers = (typeof authHeaders === 'function') ? authHeaders() : {};
         const url = isQ ? `${API_URL}?part=quotes` : `${API_URL}?cvd_tf=${currentCvdTf}&rsi_tf=${currentCvdTf}`;
         const res = await fetch(url, { signal: ctrl.signal, headers: headers });
         if (res.status === 401) {
-            if (mySeq === st.seq && typeof handleAuthExpired === 'function') handleAuthExpired();
+            // 더 새로운 요청이 이미 시작됐으면 그쪽 결과로 판단 (오래된 401이 신선한 세션을 잠그지 않게)
+            if (mySeq === st.seq && startSeq === _reqStartSeq && typeof handleAuthExpired === 'function') handleAuthExpired();
             return;
         }
         if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
@@ -294,16 +303,30 @@ async function fetchRealMarketData(force = false, part = 'full') {
             () => renderDirection(data.direction),
             () => renderReversal(data.reversal),
         ];
-        (isQ ? quoteRenderers : [...quoteRenderers, ...fullRenderers])
-            .forEach(fn => { try { fn(); } catch (e) { console.error('렌더링 에러:', e); } });
+        const run = (fns) => fns.forEach(fn => { try { fn(); } catch (e) { console.error('렌더링 에러:', e); } });
+        // 시세 구간: quotes/full 공통 순번으로 오래된 응답의 덮어쓰기 차단 (감사 S7)
+        if (startSeq > _lastQuoteRenderSeq) {
+            _lastQuoteRenderSeq = startSeq;
+            run(quoteRenderers);
+        }
+        if (!isQ && startSeq > _lastFullRenderSeq) {
+            _lastFullRenderSeq = startSeq;
+            run(fullRenderers);
+        }
     } catch (err) {
+        if (err && err.name === 'AbortError' && mySeq !== st.seq) return; // 강제 재요청으로 취소된 이전 요청
         console.error('API Fetch 오류 상세:', err);
         if (mySeq === st.seq) setText('global-source-badge', 'API 연결 실패 · 재시도 중');
     } finally {
         clearTimeout(timer);
-        if (mySeq === st.seq) st.inFlight = false;
+        if (mySeq === st.seq) { st.inFlight = false; st.ctrl = null; }
     }
 }
+
+document.addEventListener('DOMContentLoaded', () => {
+    const vpBtn = document.getElementById('vp-toggle');
+    if (vpBtn) vpBtn.addEventListener('click', toggleVp);
+});
 
 // 폴링 시작점 (auth.js의 로그인 성공/토큰 확인 후에 호출됨)
 let _pollStarted = false;
