@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v16"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v16 2026-12-23 (예산 소진 즉시 폴백·ES 세션일 절단·prev_close 기준일 정렬·IV Rank 당일 캐시·BVC 분산 절대 하한·헤드라인 오류 TTL/single-flight·early 판정 기준 통일)
+DASHBOARD_VERSION = "dashboard-v17"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v17 2026-12-23 (IV Rank 쓰기 성공 시에만 캐시·rank 클램프·OAuth state KV 오류 fail-closed·공유 캐시 구토큰 반환 방지·거래량 게이지 마감 상한·예산 소진 후 제출 생략·휴장일 세션일 절단)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -1415,7 +1415,13 @@ def get_schwab_token(force_refresh=False):
                     finally:
                         _TOKEN_LOCK.release()
                 # 락 획득 실패(다른 스레드 갱신 중)여도 반환 직전 dead를
-                # 재확인한다 — 그 사이 401 폐기가 있었으면 되살리지 않는다
+                # 재확인한다 — 그 사이 401 폐기가 있었으면 되살리지 않는다.
+                # 락을 잡은 사이 다른 스레드가 더 새 토큰으로 _TOKEN을
+                # 올렸으면(kv_exp-30 <= _TOKEN["exp"]) 읽어 둔 구 kv_access가
+                # 아니라 현행 _TOKEN["value"]를 반환한다.
+                _cur = _TOKEN["value"]
+                if _cur and _TOKEN["exp"] >= kv_exp - 30 and not _token_is_dead(_cur):
+                    return _cur, "연결됨 (공유 캐시)"
                 if kv_access and not _token_is_dead(kv_access):
                     return kv_access, "연결됨 (공유 캐시)"
     if not _TOKEN_LOCK.acquire(timeout=8):
@@ -2075,8 +2081,10 @@ def get_all_quotes(token):
                     _hit = _cache_peek(f"yahoo-contract:{y}", max_age=300)
                     if _hit is not None:
                         refs.setdefault(k, []).append(_hit)
-                    else:
+                    elif time.time() < _y_deadline:
                         futs[(k, y)] = _ext_submit(_yahoo_contract_ref, y)
+                    # 예산 소진 후 제출은 _y_wait가 즉시 None이라 응답
+                    # 지연은 없지만 워커·세마포어 슬롯만 낭비한다
                 for (k, _y), f in futs.items():
                     refs.setdefault(k, []).append(_y_wait(f))
             for k in fut_keys:
@@ -2094,7 +2102,7 @@ def get_all_quotes(token):
                     # 동기 호출이라 잔여 예산 안에서만 기다리고, 모자라면
                     # 캐시에 있는 값만 쓴다 (백그라운드가 채우면 다음 폴링 반영).
                     best_prev = _cache_peek(f"yahoo-prev:{YAHOO_FUTURES[k]}", max_age=300)
-                    if best_prev is None:
+                    if best_prev is None and time.time() < _y_deadline:
                         _pf = _ext_submit(_yahoo_prev_ref, YAHOO_FUTURES[k])
                         best_prev = _y_wait(_pf)
                     if best_prev is None:
@@ -2853,7 +2861,11 @@ def _rth_vol_gauge(es_candles, now_et):
             # 당일 것으로 잡지 않는다 — 아래 Yahoo 당일 구간으로 폴백
         y5 = _yahoo_es_1m_5d()
         if vol_so_far is None and y5:
-            vol_so_far = sum(c["v"] for c in y5 if rth_start_ts <= c["t"] <= now_ts)
+            # 마감 후(16:05~17:59 등) 폴백이면 now_ts까지 합산해 시간외
+            # 거래량이 정규장 거래량에 섞인다. 그날 마감 시각으로 캡한다.
+            _close_ts = rth_start_ts + int(_win_min * 60)
+            vol_so_far = sum(c["v"] for c in y5
+                             if rth_start_ts <= c["t"] <= now_ts and c["t"] < _close_ts)
         if vol_so_far is None or vol_so_far <= 0:
             return None
 
@@ -3556,8 +3568,19 @@ def get_base_candles(token, ssym, freq, days):
             if _is_fut and _dt.hour >= 18:
                 _sd += timedelta(days=1)
             _sess_dates.append(_sd)
-        _keep = set(sorted(set(_sess_dates))[-days:])
-        cs = [dict(c) for c, _sd in zip(cs, _sess_dates) if _sd in _keep]
+        # 휴장일 세션일(예: MLK 월요일 — 일요일 저녁 봉이 그 날짜로
+        # 묶인다)은 정규장이 없어 days를 차지하면 안 된다. 차지하면
+        # 휴장일 다음 날 장 시작 직전 days=2가 {휴장일, 오늘}만 남아
+        # 직전 정규장(금요일)이 잘린다. 정규장이 있는 세션일만 세어
+        # 절단 기준일을 정하고, 그 이후 봉(휴장일 globex 포함)은 유지.
+        _rth_dates = sorted({d for d in _sess_dates
+                             if d.weekday() < 5 and not _is_market_holiday(d)})
+        if _rth_dates:
+            _cutoff = _rth_dates[-days] if len(_rth_dates) >= days else _rth_dates[0]
+            cs = [dict(c) for c, _sd in zip(cs, _sess_dates) if _sd >= _cutoff]
+        else:
+            _keep = set(sorted(set(_sess_dates))[-days:])
+            cs = [dict(c) for c, _sd in zip(cs, _sess_dates) if _sd in _keep]
     else:
         cs = [dict(c) for c in cs]
     if not cs:
@@ -5642,6 +5665,20 @@ _IV_RANK_CACHE = (None, None)  # (날짜, hist) 당일 메모리 캐시
 _IV_RANK_LOCK = threading.Lock()
 
 
+def _iv_rank_result(hist, vix):
+    """히스토리+현재 VIX → rank 결과. 당일 아침 값만 히스토리에 들어가므로
+    장중 VIX가 1년 고/저를 돌파하면 rank가 0~100 밖으로 나갈 수 있어
+    클램프한다 (표시는 0~100% 척도)."""
+    vals = [v for _, v in hist if isinstance(v, (int, float)) and v > 0]
+    if len(vals) < 20:
+        return {"rank": None, "note": f"적립 중 ({len(vals)}/20일)"}
+    lo, hi = min(vals), max(vals)
+    rank = 0.0 if hi <= lo else round((vix - lo) / (hi - lo) * 100.0, 1)
+    rank = max(0.0, min(100.0, rank))
+    return {"rank": rank, "vix": round(vix, 2), "lo": round(lo, 2),
+            "hi": round(hi, 2), "days": len(vals)}
+
+
 def _get_iv_rank(vix_q, now_et):
     """IV Rank = (현재 VIX - 1년 최저) / (1년 최고 - 1년 최저) * 100.
     히스토리는 JSON blob 1개로 관리해 KV 호출을 1~2회로 제한 (365회 순차 조회 금지).
@@ -5663,13 +5700,7 @@ def _get_iv_rank(vix_q, now_et):
         else:
             hist = None
         if hist is not None:
-            vals = [v for _, v in hist if isinstance(v, (int, float)) and v > 0]
-            if len(vals) < 20:
-                return {"rank": None, "note": f"적립 중 ({len(vals)}/20일)"}
-            lo, hi = min(vals), max(vals)
-            rank = 0.0 if hi <= lo else round((vix - lo) / (hi - lo) * 100.0, 1)
-            return {"rank": rank, "vix": round(vix, 2), "lo": round(lo, 2),
-                    "hi": round(hi, 2), "days": len(vals)}
+            return _iv_rank_result(hist, vix)
         hist = []
         raw = kv_get("ivrank:hist:v1")
         if raw is KV_ERROR:
@@ -5682,18 +5713,19 @@ def _get_iv_rank(vix_q, now_et):
                 return None  # 손상 시에도 덮어쓰지 않는다 (수동 복구 여지 보존)
             if not isinstance(hist, list):
                 return None
+        _persisted = True
         if not hist or hist[-1][0] != today:
             hist.append([today, round(vix, 2)])
             hist = hist[-400:]
-            kv_set("ivrank:hist:v1", json.dumps(hist), ex_seconds=400 * 86400)
-        with _IV_RANK_LOCK:
-            _IV_RANK_CACHE = (today, list(hist))
-        vals = [v for _, v in hist if isinstance(v, (int, float)) and v > 0]
-        if len(vals) < 20:
-            return {"rank": None, "note": f"적립 중 ({len(vals)}/20일)"}
-        lo, hi = min(vals), max(vals)
-        rank = 0.0 if hi <= lo else round((vix - lo) / (hi - lo) * 100.0, 1)
-        return {"rank": rank, "vix": round(vix, 2), "lo": round(lo, 2), "hi": round(hi, 2), "days": len(vals)}
+            _persisted = kv_set("ivrank:hist:v1", json.dumps(hist),
+                                ex_seconds=400 * 86400)
+        if _persisted:
+            with _IV_RANK_LOCK:
+                _IV_RANK_CACHE = (today, list(hist))
+        # 쓰기 실패 시 메모리 캐시를 갱신하지 않는다 — 갱신하면 그날
+        # 첫 요청의 일시 실패로 하루 종일 재시도가 사라진다. 다음
+        # 폴링이 KV를 다시 읽어 append+쓰기를 재시도한다.
+        return _iv_rank_result(hist, vix)
     except Exception:
         return None
 
@@ -6384,7 +6416,16 @@ def schwab_callback(request: Request, code: Optional[str] = None, state: Optiona
     env_state = (os.environ.get("SCHWAB_OAUTH_STATE") or "").strip()
     pending_state = kv_get("schwab:oauth_state") if KV_AVAILABLE else None
     if pending_state is KV_ERROR:
-        pending_state = None
+        if not env_state:
+            # 발급된 1회용 state가 있었는지 알 수 없는 상태다. None으로
+            # 내려 검증을 건너뛰면 fail-open이 된다. KV가 죽어 있으면
+            # 어차피 아래 토큰 저장도 실패(503)하므로, 여기서 거부하고
+            # 재인증을 안내하는 쪽이 안전하고 수동 흐름도 깨지지 않는다.
+            logger.warning("schwab callback: oauth_state KV error - fail-closed")
+            return HTMLResponse(
+                "<h1>인증 실패 (일시 오류)</h1><p>state 확인에 실패했습니다. "
+                "잠시 후 다시 인증하세요.</p>", status_code=503)
+        pending_state = None  # env state로 검증하므로 KV 조회 실패 무관
     if env_state:
         if not state or not _ct_eq(state, env_state):
             logger.warning("schwab callback state mismatch (env)")
