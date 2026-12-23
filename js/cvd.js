@@ -7,6 +7,16 @@ function cvdApiUrl() {
     try { return API_URL; } catch (e) { return 'https://0-dte-seven.vercel.app/api/market-data'; }
 }
 
+// escHtml(utils.js) 로드 순서 의존 제거: 없으면 자체 구현으로 폴백하고,
+// 숫자 등 비문자열도 String 변환 후 이스케이프한다.
+function escHtml(s) {
+    if (typeof escapeHtml === 'function') return escHtml(s);
+    if (s === null || s === undefined) return '';
+    return String(s).replace(/[&<>"']/g, function(c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+}
+
 function safeSet(id, val) {
     var el = document.getElementById(id);
     if (el && val !== undefined && val !== null) {
@@ -18,16 +28,18 @@ function fmtVolM(shares) {
     if (shares === null || shares === undefined || isNaN(shares)) return '--';
     var abs = Math.abs(shares);
     if (abs >= 1000000) return (shares / 1000000).toFixed(2) + 'M';
-    if (abs >= 1000) return (shares / 1000).toFixed(0) + 'K';
-    return Math.round(shares).toString();
+    if (abs >= 1000) { var k = Math.round(shares / 1000); return (k === 0 ? 0 : k) + 'K'; }
+    var r = Math.round(shares);
+    return (r === 0 ? 0 : r).toString(); // -0 방지
 }
 
 function fmtYAxisVol(shares) {
     if (shares === null || shares === undefined || isNaN(shares)) return '--';
     var abs = Math.abs(shares);
     if (abs >= 1000000) return (shares / 1000000).toFixed(1) + 'M';
-    if (abs >= 1000) return Math.round(shares / 1000) + 'K';
-    return Math.round(shares).toString();
+    if (abs >= 1000) { var k2 = Math.round(shares / 1000); return (k2 === 0 ? 0 : k2) + 'K'; }
+    var r2 = Math.round(shares);
+    return (r2 === 0 ? 0 : r2).toString();
 }
 
 // 부호 포함 볼륨 표기 (CVD 값용: +1.25M / -800K)
@@ -67,8 +79,15 @@ function fetchCvdData(tf, onData) {
     _cvdFetchCtrl = ctrl;
     _cvdFetchInFlight = true;
     _cvdFetchTf = tf;
-    return fetchWithTimeout(
-        cvdApiUrl() + '?cvd_tf=' + encodeURIComponent(tf) + '&_t=' + Date.now(),
+    var _fetch = (typeof fetchWithTimeout === 'function')
+        ? fetchWithTimeout
+        : function(url, opts, ms, c) {
+            var t = setTimeout(function() { c.abort(); }, ms || 15000);
+            return fetch(url, Object.assign({}, opts || {}, { signal: c.signal }))
+                .finally(function() { clearTimeout(t); });
+        };
+    return _fetch(
+        cvdApiUrl() + '?cvd_tf=' + encodeURIComponent(tf) + '&rsi_tf=' + encodeURIComponent(tf) + '&_t=' + Date.now(),
         { headers: (typeof authHeaders === 'function') ? authHeaders() : {} },
         20000, ctrl)
         .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
@@ -104,22 +123,14 @@ function changeCvdTimeframe(tf) {
         btn.classList.toggle('hover:bg-slate-700', !active);
     });
 
-    // 5m cuqaasamee 1m akka hin agarsiisneef kallattiin API cvd_tf waliin waama
-    // (인증 헤더 필수 — 없으면 401이라 다음 정기 폴링까지 반영이 안 됨)
-    var reqTf = currentCvdTf;
-    fetchCvdData(reqTf, function(d) {
-        if (d && d.cvd) {
-            renderCvd(d.cvd);
-        }
-        // RSI 배지도 새 시간봉으로 바로 바꾸기 (2026-11-30: 30초 폴링까지 기다리면 안 바뀌는 줄 앎).
-        if (typeof fetchRealMarketData === 'function') {
-            fetchRealMarketData(true);
-        }
-    }).then(function(ok) {
-        if (ok === false && reqTf === currentCvdTf && typeof fetchRealMarketData === 'function') {
-            fetchRealMarketData();
-        }
-    });
+    // 풀 엔드포인트는 한 번만 호출한다. fetchRealMarketData가 cvd_tf·rsi_tf를
+    // 함께 보내 CVD와 RSI 배지를 같은 응답으로 갱신하므로, 별도 CVD 조회 후
+    // 다시 풀 조회를 때리는 이중 호출을 하지 않는다 (Vercel/Schwab 쿼터 절약).
+    if (typeof fetchRealMarketData === 'function') {
+        fetchRealMarketData(true);
+    } else {
+        fetchCvdData(currentCvdTf, function(d) { if (d && d.cvd) renderCvd(d.cvd); });
+    }
 }
 window.changeCvdTimeframe = changeCvdTimeframe;
 window.setCvdTimeframe = changeCvdTimeframe;
@@ -143,6 +154,24 @@ function clearCvdStale(reason) {
     safeSet('cvd-summary-text', reason || 'CVD 데이터를 불러올 수 없습니다.');
     safeSet('cvd-buy-pct', '▲ Buy --');
     safeSet('cvd-sell-pct', '▼ Sell --');
+    ['10', '30', '60'].forEach(function(w) {
+        safeSet('cvd-buy-pct-' + w, '▲ Buy --');
+        safeSet('cvd-sell-pct-' + w, '▼ Sell --');
+    });
+    var bf = document.getElementById('cvd-bar-fill');
+    if (bf) bf.style.width = '0%';
+    var sf = document.getElementById('cvd-sell-fill');
+    if (sf) sf.style.width = '0%';
+    var pill0 = document.getElementById('cvd-status-pill');
+    if (pill0) {
+        pill0.textContent = '• Balanced';
+        pill0.className = 'text-xs font-bold px-2.5 py-1 rounded bg-slate-800 text-slate-300 border border-slate-700';
+    }
+    safeSet('cvd-last-time', '--');
+    safeSet('cvd-agg-range', '--');
+    safeSet('cvd-data-desc', '--');
+    safeSet('cvd-y-max', '--');
+    safeSet('cvd-y-mid', '--');
     safeSet('cvd-inspect-cvd', '--');
     safeSet('cvd-recent-vol', '--');
     safeSet('cvd-total-vol', '--');
@@ -205,7 +234,7 @@ function renderCvdDirect(cvd) {
     // 백엔드가 명시한 단위 배율 사용 (휴리스틱 추측 제거)
     var unitMult = Number(cvd.vol_scale) > 0 ? Number(cvd.vol_scale) : 1000;
 
-    var maxVolShares = 1000;
+    var maxVolShares = 0; // 실제 최대값 기준 (얇은 야간 봉 과소 표시 방지)
     var totalVolShares = 0;
     var cvdVals = [0]; // 0 irraa jalqabuun sararri CVD akka faallaa hin deemne taasisa
 
@@ -243,10 +272,15 @@ function renderCvdDirect(cvd) {
 
     var pill = document.getElementById('cvd-status-pill');
     if (pill) {
-        if (buyPctRound >= 53) {
+        // 백엔드 tone(buy_pct_raw 기준)을 그대로 쓴다 — 반올림값으로 재판정하면
+        // 52.6%에서 백엔드 Balanced vs 화면 Buying Pressure로 어긋난다.
+        var tone = cvd.tone || ((cvd.buy_pct_raw !== undefined && cvd.buy_pct_raw !== null)
+            ? (Number(cvd.buy_pct_raw) >= 53 ? 'bull' : (Number(cvd.buy_pct_raw) <= 47 ? 'bear' : 'flat'))
+            : (buyPctRound >= 53 ? 'bull' : (buyPctRound <= 47 ? 'bear' : 'flat')));
+        if (tone === 'bull') {
             pill.textContent = '↑ Buying Pressure';
             pill.className = 'text-xs font-bold px-2.5 py-1 rounded bg-emerald-950/90 text-emerald-400 border border-emerald-700/60';
-        } else if (buyPctRound <= 47) {
+        } else if (tone === 'bear') {
             pill.textContent = '↓ Selling Pressure';
             pill.className = 'text-xs font-bold px-2.5 py-1 rounded bg-rose-950/90 text-rose-400 border border-rose-700/60';
         } else {
@@ -286,7 +320,7 @@ function renderCvdDirect(cvd) {
             var title = (gv.ratio !== undefined && gv.ratio !== null)
                 ? ('예상 최종 ' + gv.projected_fmt + ' · 최근 ' + gv.nights + sessWord + ' 평균 ' + gv.avg_fmt + ' · 비율 ' + gv.ratio)
                 : (gv.avg != null ? '세션 초반 — 30분 이후에 평소 대비 판정 표시' : ('최근 평균 수집 중 (' + gv.nights + sessWord + ')'));
-            vgEl.innerHTML = '<span style="background:' + toneBg + ';color:' + toneFg + ';font-weight:700;padding:1px 6px;border-radius:9999px;white-space:nowrap" title="' + escapeHtml(title) + '">' + escapeHtml(gv.label) + escapeHtml(pctTxt) + '</span>';
+            vgEl.innerHTML = '<span style="background:' + toneBg + ';color:' + toneFg + ';font-weight:700;padding:1px 6px;border-radius:9999px;white-space:nowrap" title="' + escHtml(title) + '">' + escHtml(gv.label) + escHtml(pctTxt) + '</span>';
             vgEl.title = title;
         } else { vgEl.innerHTML = ''; }
     }
@@ -302,18 +336,27 @@ function renderCvdDirect(cvd) {
         var sellPct10 = (cvd.sell_pct_10 !== undefined && cvd.sell_pct_10 !== null) ? Number(cvd.sell_pct_10) : (100 - buyPct10);
         safeSet('cvd-buy-pct-10', '▲ Buy ' + buyPct10 + '% (' + (cvd.buy_vol_10 || '--') + ')');
         safeSet('cvd-sell-pct-10', '▼ Sell ' + sellPct10 + '% (' + (cvd.sell_vol_10 || '--') + ')');
+    } else {
+        safeSet('cvd-buy-pct-10', '▲ Buy --');
+        safeSet('cvd-sell-pct-10', '▼ Sell --');
     }
     if (cvd.buy_pct_30 !== undefined && cvd.buy_pct_30 !== null) {
         var buyPct30 = Number(cvd.buy_pct_30);
         var sellPct30 = (cvd.sell_pct_30 !== undefined && cvd.sell_pct_30 !== null) ? Number(cvd.sell_pct_30) : (100 - buyPct30);
         safeSet('cvd-buy-pct-30', '▲ Buy ' + buyPct30 + '% (' + (cvd.buy_vol_30 || '--') + ')');
         safeSet('cvd-sell-pct-30', '▼ Sell ' + sellPct30 + '% (' + (cvd.sell_vol_30 || '--') + ')');
+    } else {
+        safeSet('cvd-buy-pct-30', '▲ Buy --');
+        safeSet('cvd-sell-pct-30', '▼ Sell --');
     }
     if (cvd.buy_pct_60 !== undefined && cvd.buy_pct_60 !== null) {
         var buyPct60 = Number(cvd.buy_pct_60);
         var sellPct60 = (cvd.sell_pct_60 !== undefined && cvd.sell_pct_60 !== null) ? Number(cvd.sell_pct_60) : (100 - buyPct60);
         safeSet('cvd-buy-pct-60', '▲ Buy ' + buyPct60 + '% (' + (cvd.buy_vol_60 || '--') + ')');
         safeSet('cvd-sell-pct-60', '▼ Sell ' + sellPct60 + '% (' + (cvd.sell_vol_60 || '--') + ')');
+    } else {
+        safeSet('cvd-buy-pct-60', '▲ Buy --');
+        safeSet('cvd-sell-pct-60', '▼ Sell --');
     }
 
     var barFill = document.getElementById('cvd-bar-fill');
@@ -341,7 +384,10 @@ function renderCvdDirect(cvd) {
 
     var xStart = 36, xEnd = 585, yTop = 24, yZero = 130;
     var staticLines = [];
-    var allLines = svg.querySelectorAll('line');
+    // 축 선은 명시 클래스(cvd-axis-line)로만 찾는다 — 범례용 line이 추가돼도
+    // 축 좌표가 엉뚱하게 잡히지 않게. 클래스가 없으면 옛 휴리스틱으로 폴백.
+    var allLines = svg.querySelectorAll('line.cvd-axis-line');
+    if (!allLines.length) allLines = svg.querySelectorAll('line');
     for (var li = 0; li < allLines.length; li++) {
         var ln = allLines[li];
         if (vGridGroup && vGridGroup.contains(ln)) continue;
@@ -367,7 +413,7 @@ function renderCvdDirect(cvd) {
     var chartW = xEnd - xStart;
     var chartH = yZero - yTop;
     var stepX = chartW / bars.length;
-    var barW = Math.max(2, Math.min(18, stepX * 0.72));
+    var barW = Math.max(0.6, Math.min(18, stepX * 0.72)); // 1m 390봉에서도 겹치지 않게 stepX 비례
 
     if (vGridGroup) {
         var gridHtml = '';
@@ -378,20 +424,26 @@ function renderCvdDirect(cvd) {
             if (isHalfHour) {
                 var gx = xStart + (i + 0.5) * stepX;
                 gridHtml += '<line x1="' + gx.toFixed(1) + '" y1="' + yTop.toFixed(1) + '" x2="' + gx.toFixed(1) + '" y2="' + yZero.toFixed(1) + '" stroke="rgba(71, 85, 105, 0.35)" stroke-width="1" stroke-dasharray="2,3" />';
-                gridHtml += '<text x="' + gx.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="middle">' + escapeHtml(tStr) + '</text>';
+                gridHtml += '<text x="' + gx.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="middle">' + escHtml(tStr) + '</text>';
             }
         });
-        var lastTimeStr = formatEtTime(lastBar.t);
-        if (!isOvernightSess && lastTimeStr !== '16:00') {
-            gridHtml += '<line x1="' + xEnd.toFixed(1) + '" y1="' + yTop.toFixed(1) + '" x2="' + xEnd.toFixed(1) + '" y2="' + yZero.toFixed(1) + '" stroke="rgba(71, 85, 105, 0.35)" stroke-width="1" stroke-dasharray="2,3" />';
-            gridHtml += '<text x="' + xEnd.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="middle">16:00</text>';
-        }
+        // 우측 끝 라벨은 실제 마지막 봉 종료 시각 (장중이면 현재 봉 끝,
+        // 마감 후면 16:00/조기폐장 13:00이 자동으로 찍힌다 — 하드코딩 금지)
+        var tfMins = { '1m': 1, '5m': 5, '10m': 10, '15m': 15, '30m': 30, '1h': 60 }[currentCvdTf] || 10;
+        var endLabel = formatEtTime(lastBar.t + tfMins * 60);
+        gridHtml += '<line x1="' + xEnd.toFixed(1) + '" y1="' + yTop.toFixed(1) + '" x2="' + xEnd.toFixed(1) + '" y2="' + yZero.toFixed(1) + '" stroke="rgba(71, 85, 105, 0.35)" stroke-width="1" stroke-dasharray="2,3" />';
+        gridHtml += '<text x="' + xEnd.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="end">' + escHtml(endLabel) + '</text>';
         // CVD 우측 축 라벨 (CVD 라인은 자체 스케일로 정규화 — 좌측 볼륨 축과 무관)
         var yForCvd = function(cv) { return yZero - (((cv - minCvd) / cvdSpan) * (chartH * 0.82) + chartH * 0.08); };
         var midCvd = (maxCvd + minCvd) / 2;
-        gridHtml += '<text x="' + (xEnd + 6).toFixed(1) + '" y="' + (yForCvd(maxCvd) + 3).toFixed(1) + '" fill="#fbbf24" font-size="9" font-family="monospace">' + escapeHtml(fmtSignedM(maxCvd * unitMult)) + '</text>';
-        gridHtml += '<text x="' + (xEnd + 6).toFixed(1) + '" y="' + (yForCvd(midCvd) + 3).toFixed(1) + '" fill="#fbbf24" font-size="9" font-family="monospace">' + escapeHtml(fmtSignedM(midCvd * unitMult)) + '</text>';
-        gridHtml += '<text x="' + (xEnd + 6).toFixed(1) + '" y="' + (yForCvd(minCvd) + 3).toFixed(1) + '" fill="#fbbf24" font-size="9" font-family="monospace">' + escapeHtml(fmtSignedM(minCvd * unitMult)) + '</text>';
+        gridHtml += '<text x="' + (xEnd + 6).toFixed(1) + '" y="' + (yForCvd(maxCvd) + 3).toFixed(1) + '" fill="#fbbf24" font-size="9" font-family="monospace">' + escHtml(fmtSignedM(maxCvd * unitMult)) + '</text>';
+        gridHtml += '<text x="' + (xEnd + 6).toFixed(1) + '" y="' + (yForCvd(midCvd) + 3).toFixed(1) + '" fill="#fbbf24" font-size="9" font-family="monospace">' + escHtml(fmtSignedM(midCvd * unitMult)) + '</text>';
+        gridHtml += '<text x="' + (xEnd + 6).toFixed(1) + '" y="' + (yForCvd(minCvd) + 3).toFixed(1) + '" fill="#fbbf24" font-size="9" font-family="monospace">' + escHtml(fmtSignedM(minCvd * unitMult)) + '</text>';
+        // CVD 0 기준선 — 양수/음수 전환 지점을 축 없이 읽을 수 있게
+        if (minCvd < 0 && maxCvd > 0) {
+            var y0 = yForCvd(0);
+            gridHtml += '<line x1="' + xStart.toFixed(1) + '" y1="' + y0.toFixed(1) + '" x2="' + xEnd.toFixed(1) + '" y2="' + y0.toFixed(1) + '" stroke="rgba(251, 191, 36, 0.45)" stroke-width="1" stroke-dasharray="4,3" />';
+        }
         vGridGroup.innerHTML = gridHtml;
     }
 
@@ -405,7 +457,7 @@ function renderCvdDirect(cvd) {
             var by = yZero - bh;
             var fill = b.is_bull ? 'rgba(16, 185, 129, 0.75)' : 'rgba(244, 63, 94, 0.75)';
             var stroke = b.is_bull ? '#10b981' : '#f43f5e';
-            barsHtml += '<rect x="' + bx.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="0.8" rx="1" />';
+            barsHtml += '<rect x="' + bx.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + (barW < 2 ? '0.3' : '0.8') + '" rx="1" />';
         });
         realBarsGroup.innerHTML = barsHtml;
     }
@@ -470,7 +522,11 @@ function initCvdInteraction() {
     function inspectAt(clientX) {
         if (!cvdBarsCache || !cvdBarsCache.bars || !cvdBarsCache.bars.length) return;
         var rect = svg.getBoundingClientRect();
-        var relX = (clientX - rect.left) / rect.width;
+        // SVG 전체 너비가 아니라 실제 그리기 구간(xStart~xEnd, viewBox 좌표) 기준
+        var vbW = (svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width) || 500;
+        var plotX = (clientX - rect.left) / rect.width * vbW;
+        var x0 = cvdBarsCache.xStart, x1 = cvdBarsCache.xEnd;
+        var relX = (plotX - x0) / ((x1 - x0) || 1);
         var idx = Math.min(cvdBarsCache.bars.length - 1, Math.max(0, Math.floor(relX * cvdBarsCache.bars.length)));
         var bar = cvdBarsCache.bars[idx];
         if (!bar) return;
@@ -509,7 +565,7 @@ document.addEventListener('DOMContentLoaded', function() {
     initCvdInteraction();
     // TF 버튼: 인라인 onclick 제거 후 여기서 바인딩 (CSP script-src 'unsafe-inline' 불필요화)
     document.querySelectorAll('#cvd-tf-group button').forEach(function(btn) {
-        btn.addEventListener('click', function() { changeCvdTimeframe(btn.getAttribute('data-tf')); });
+        btn.addEventListener('click', function() { changeCvdTimeframe(btn.getAttribute('data-tf') || btn.innerText); });
     });
 });
 
@@ -530,8 +586,8 @@ function renderCvdOvernight(cvdOn, mainMode) {
     var scale = Number(cvdOn.vol_scale) > 0 ? Number(cvdOn.vol_scale) : 1000;
     var lastCvd = Number(cvdOn.bars[cvdOn.bars.length - 1].cvd_line || 0) * scale;
     var unitLbl = cvdOn.vol_unit_label || '계약';
-    el.innerHTML = '🌙 야간 CVD <span class="' + toneCls + ' font-bold">' + escapeHtml(toneTxt) + '</span>'
-        + ' <span class="text-slate-500">' + escapeHtml(cvdOn.aggregate_range || '') + '</span>'
-        + ' · Buy ' + escapeHtml(cvdOn.buy_pct) + '% / Sell ' + escapeHtml(cvdOn.sell_pct) + '%'
-        + ' · CVD <span class="text-amber-200 font-bold">' + escapeHtml(fmtSignedM(lastCvd)) + '</span> ' + escapeHtml(unitLbl);
+    el.innerHTML = '🌙 야간 CVD <span class="' + toneCls + ' font-bold">' + escHtml(toneTxt) + '</span>'
+        + ' <span class="text-slate-500">' + escHtml(cvdOn.aggregate_range || '') + '</span>'
+        + ' · Buy ' + escHtml(cvdOn.buy_pct) + '% / Sell ' + escHtml(cvdOn.sell_pct) + '%'
+        + ' · CVD <span class="text-amber-200 font-bold">' + escHtml(fmtSignedM(lastCvd)) + '</span> ' + escHtml(unitLbl);
 }
