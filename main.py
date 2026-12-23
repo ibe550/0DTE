@@ -3969,7 +3969,9 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
         for c in contracts:
             e = _oi_all.setdefault(c["K"], {"call_oi": 0.0, "put_oi": 0.0})
             e["call_oi" if c["side"] == "C" else "put_oi"] += c["oi"]
-        if _oi_all:
+        # OI가 전부 0이면(야간 OI 갱신 전) 모든 행사가의 손실이 0이라
+        # min()이 최저 행사가를 가짜 Max Pain으로 반환한다 — 만들지 않는다.
+        if _oi_all and sum(e["call_oi"] + e["put_oi"] for e in _oi_all.values()) > 0:
             _strikes = sorted(_oi_all.keys())
             def _writer_loss(px):
                 tot = 0.0
@@ -4005,13 +4007,15 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
             s_cur += step
         crossings = []
         for (s1, g1), (s2, g2) in zip(grid, grid[1:]):
-            if g1 == 0:
-                crossings.append(s1)
-            elif (g1 < 0 < g2) or (g1 > 0 > g2):
+            # 부호가 실제로 바뀌는 구간만 교차로 인정. OI=0이면 전 구간 0이라
+            # 옛 코드는 현물 자체를 가짜 플립으로 반환했다 (2026-12-22 야간).
+            if (g1 < 0 < g2) or (g1 > 0 > g2):
                 crossings.append(s1 + (s2 - s1) * (0.0 - g1) / (g2 - g1))
         if crossings:
             real_gamma_flip = round(min(crossings, key=lambda x: abs(x - S)) * scale, 1)
             gamma_flip_note = "총 GEX=0 지점 (spot 그리드 재계산)"
+        elif all(gv == 0 for _, gv in grid):
+            gamma_flip_note = "OI 없음 — Zero-Gamma 계산 불가"
         else:
             gamma_flip_note = "±6% 구간에 Zero-Gamma 없음"
     except Exception:
@@ -4031,8 +4035,12 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
         "call_wall": round(call_wall, 1) if call_wall else None, "put_wall": round(put_wall, 1) if put_wall else None,
         "gamma_flip": real_gamma_flip, "gamma_flip_note": gamma_flip_note,
         "em_pt": round(em_pt, 1) if em_pt else None, "em_expiration": exp_date, "expected_move": f"±{em_pt:.1f}pt ({em_pt / spot * 100:.2f}%)" if em_pt else None,
-        "net_gex": fmt_dollars(net_total), "regime": "positive" if net_total >= 0 else "negative",
-        "regime_text": "양(+) 감마 우세 - 딜러 헤지가 변동성 억제" if net_total >= 0 else "음(−) 감마 우세 - 변동성 증폭 구간",
+        "net_gex": fmt_dollars(net_total),
+        "regime": "positive" if net_total > 0 else ("negative" if net_total < 0 else "neutral"),
+        "regime_text": ("양(+) 감마 우세 - 딜러 헤지가 변동성 억제" if net_total > 0
+                        else "음(−) 감마 우세 - 변동성 증폭 구간" if net_total < 0
+                        else "OI 없음 — 감마 체제 판단 불가" if (pc_call_oi + pc_put_oi) <= 0
+                        else "중립 감마 — 방향성 헤지 압력 약함"),
         "strike_count": len(per), "by_strike": by_strike,
         "abs_pin_strike": abs_pin_strike,
         "abs_pin_val": abs_pin_val,
