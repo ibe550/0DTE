@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v19"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v19 2026-12-23 (rev-inv kv_claim 1회화·BVC 메모 최신 1벌·토큰 중복 분기/원자 읽기·무발표일 OpEx·레벨 기준일 라벨)
+DASHBOARD_VERSION = "dashboard-v21"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v21 2026-12-23 (rev-inv kv_claim 1회화·BVC 메모 최신 1벌·토큰 중복 분기/원자 읽기·무발표일 OpEx·레벨 기준일 라벨)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -1311,15 +1311,28 @@ def send_telegram_ma_alert(events, ma, spx_price, now_et, ratio=None):
         title = f"📉 MA선 이탈 · {ma['bar_time']} ET"
     else:
         title = f"⚡ MA선 돌파/이탈 · {ma['bar_time']} ET"
+    # SPX 시세 결측이면 마지막 비율로 환산 표시 (SPY 원값을 SPX 선처럼
+    # 보여주면 안 됨). 비율이 아예 없으면 SPY 기준임을 명시한다.
+    _ratio = ratio or _LAST_RATIO.get("v")
     rows = []
     for n, d in send_events:
         lvl = ma["sma"].get(n)
-        lvl_txt = f"{lvl * ratio:,.0f}" if (lvl and ratio) else (f"{lvl:.2f}" if lvl else "-")
+        if lvl and _ratio:
+            lvl_txt = f"{lvl * _ratio:,.0f}"
+        elif lvl:
+            lvl_txt = f"SPY {lvl:.2f}"
+        else:
+            lvl_txt = "-"
         rows.append((f"{n}선", f"{'상향 돌파' if d == 'up' else '하향 이탈'} (선 {lvl_txt})"))
     _stage_txt = (f"{ma['stage_up']}단계" if ma.get("lines_available", 3) >= 3
                   else f"{ma['stage_up']}/{ma.get('lines_available')}단계 (선 부족)")
     rows.append(("단계", _stage_txt + (f" · {ma['alignment']}" if ma.get("alignment") else "")))
-    rows.append(("SPX", f"{spx_price:,.2f}" if spx_price else "N/A"))
+    if spx_price:
+        rows.append(("SPX", f"{spx_price:,.2f}"))
+    elif ma.get("close") and _ratio:
+        rows.append(("SPX", f"~{ma['close'] * _ratio:,.2f} (SPY 환산)"))
+    else:
+        rows.append(("SPX", "N/A"))
     msg = _tg_msg(title, rows)
     results = _tg_send(token, chat_ids, msg)
     oks = [r["ok"] for r in results]
@@ -3068,17 +3081,28 @@ def send_telegram_leader_alert(sym, name, pct, hl, spx_p):
     if not token or not chat_ids:
         return {"status": "error", "reason": "환경변수 누락"}
     arrow = "📈" if pct > 0 else "📉"
-    direction = "상방 재료" if pct > 0 else "하방 재료"
-    src = f" ({hl['source']})" if hl.get("source") else ""
-    age = f" · {hl['age_h']:.0f}시간 전" if hl.get("age_h") is not None else ""
     price_str = f"{spx_p:,.2f}" if spx_p else "N/A"
     now_str = datetime.now(ET).strftime("%H:%M")
-    msg = _tg_msg(
-        f"{arrow} 대형주 뉴스 · {direction} · {now_str} ET",
-        [("종목", f"{sym} ({name}) {pct:+.1f}%"),
-         ("뉴스", f"{hl['title']}{src}{age}"),
-         ("SPX", price_str)],
-    )
+    if hl:
+        direction = "상방 재료" if pct > 0 else "하방 재료"
+        src = f" ({hl['source']})" if hl.get("source") else ""
+        age = f" · {hl['age_h']:.0f}시간 전" if hl.get("age_h") is not None else ""
+        msg = _tg_msg(
+            f"{arrow} 대형주 뉴스 · {direction} · {now_str} ET",
+            [("종목", f"{sym} ({name}) {pct:+.1f}%"),
+             ("뉴스", f"{hl['title']}{src}{age}"),
+             ("SPX", price_str)],
+        )
+    else:
+        # 신선한 헤드라인이 없으면 오래된 뉴스를 원인처럼 붙이지 않는다
+        # (2026-12-23 NVDA +3.1%에 7시간 전 헤드라인이 붙어 발송됨)
+        move = "급등" if pct > 0 else "급락"
+        msg = _tg_msg(
+            f"{arrow} 대형주 {move} · 원인 미확인 · {now_str} ET",
+            [("종목", f"{sym} ({name}) {pct:+.1f}%"),
+             ("뉴스", "최근 2시간 내 헤드라인 없음"),
+             ("SPX", price_str)],
+        )
     results = _tg_send(token, chat_ids, msg, timeout=10)
     oks = [r["ok"] for r in results]
     return {"status": "sent" if all(oks) else ("partial" if any(oks) else "error"),
@@ -3129,11 +3153,11 @@ def _check_leader_news(spx_p, now_et):
                 continue
             # 헤드라인도 데드라인 안에서만 기다린다 (네거티브/긍정 캐시
             # 히트면 즉시 반환, 미스면 풀에서 백그라운드로 채워짐)
-            _hit, hl = _leader_headline_peek(sym, "24h")
+            _hit, hl = _leader_headline_peek(sym, "2h", max_age_h=2)
             if not _hit:
-                hl = _wait(_ext_submit(_leader_headline, sym, [name], "24h"))
-            if not hl:
-                continue
+                hl = _wait(_ext_submit(_leader_headline, sym, [name], "2h", 2))
+            if hl and hl.get("age_h") is not None and hl["age_h"] > 2:
+                hl = None  # 오래된 헤드라인은 원인으로 붙이지 않음
             claim_val = secrets_lib.token_hex(8)
             claimed = kv_claim(key, 36 * 3600, claim_val) if KV_AVAILABLE else None
             if claimed is False:
@@ -3146,7 +3170,8 @@ def _check_leader_news(spx_p, now_et):
                 if claimed:
                     kv_release(key, claim_val)
                 continue
-            sent.append({"symbol": sym, "pct": q["pct"], "headline": hl["title"]})
+            sent.append({"symbol": sym, "pct": q["pct"],
+                         "headline": hl["title"] if hl else None})
     except Exception:
         logger.exception("leader news check failed")
     return sent or None
@@ -5537,12 +5562,21 @@ def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data, ma_
 # ─────────────────────────────────────────────────────────────
 # API 엔드포인트
 # ─────────────────────────────────────────────────────────────
+_LAST_RATIO = {"v": None, "ts": 0.0}
+
+
 def _safe_ratio(spx_p, spy_p):
-    """SPX/SPY 비율 범위 가드 (감사 N4). 상식 범위(9.0~11.0) 밖이면 None."""
+    """SPX/SPY 비율 범위 가드 (감사 N4). 상식 범위(9.0~11.0) 밖이면 None.
+    성공 시 마지막 비율을 캐시해 SPX 시세 일시 결측 때 MA 알람 표시가
+    SPY 원값(729.40)으로 떨어지지 않게 한다 (2026-12-23 James 사진)."""
     if not spx_p or not spy_p or spy_p <= 0:
         return None
     r = spx_p / spy_p
-    return r if 9.0 <= r <= 11.0 else None
+    if not (9.0 <= r <= 11.0):
+        return None
+    _LAST_RATIO["v"] = r
+    _LAST_RATIO["ts"] = time.time()
+    return r
 
 
 def _rth_completed_closes(bars, now_et, max_sessions=2):
