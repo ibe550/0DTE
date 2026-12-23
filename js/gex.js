@@ -642,6 +642,15 @@ function renderGex(g, _spot, levels) {
                 const d = v - currentSpotPrice;
                 return ` (${d >= 0 ? '+' : ''}${d.toFixed(1)}pt)`;
             };
+            // 기준일 라벨: 마감 후~18:00에는 야간(지난 밤)과 전고(오늘)가
+            // 하루 차이 나므로 날짜를 붙여 오해를 막는다.
+            const lvDate = (s) => {
+                const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || '');
+                return m ? `(${Number(m[2])}/${Number(m[3])})` : '';
+            };
+            // 빈 날짜는 N/A가 아니라 빈칸이어야 해서 직접 쓴다
+            const _od = _g$('lv-on-date'); if (_od) _od.innerText = lvDate(lv.overnight_date);
+            const _pd = _g$('lv-prev-date'); if (_pd) _pd.innerText = lvDate(lv.prev_date);
             _gSetText('lv-on-hi', _gIsNum(lv.overnight_high) ? _gFmt(lv.overnight_high, 1) + lvDist(lv.overnight_high) : _gNA);
             _gSetText('lv-on-lo', _gIsNum(lv.overnight_low) ? _gFmt(lv.overnight_low, 1) + lvDist(lv.overnight_low) : _gNA);
             _gSetText('lv-prev-hi', _gIsNum(lv.prev_high) ? _gFmt(lv.prev_high, 1) + lvDist(lv.prev_high) : _gNA);
