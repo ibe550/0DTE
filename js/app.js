@@ -280,10 +280,8 @@ async function fetchRealMarketData(force = false, part = 'full') {
             () => renderQuote('spx', data.spx, { pct: true }),
             () => renderQuote('es', data.es, { pct: true }),
             () => { renderQuote('vix1d', data.vix1d, { invert: true }); renderQuote('vix', data.vix, { invert: true }); renderIvRank(data.iv_rank); },
-            () => renderQuote('mag7', data.mag7, { pct: true }),
             () => renderQuote('wti', data.wti, { pct: true }),
             () => renderQuote('brent', data.brent, { pct: true }),
-            () => renderYields(data.yields),
         ];
         const fullRenderers = [
             () => renderShockAlert(data.shock_alert),
