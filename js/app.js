@@ -331,6 +331,8 @@ let _pollStarted = false;
 window.startAppPolling = function () {
     if (_pollStarted) { fetchRealMarketData(true); return; }
     _pollStarted = true;
+    // CNBC 시세는 잠금 해제 후에만 시작 (quotes.js가 인증 전 호출을 차단함)
+    if (typeof fetchCnbcMacroQuotes === 'function') fetchCnbcMacroQuotes(true);
     fetchRealMarketData(true);
     fetchRealMarketData(true, 'quotes');
     setInterval(() => fetchRealMarketData(false), FULL_POLL_MS);
