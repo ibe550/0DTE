@@ -424,22 +424,46 @@ function renderCvdDirect(cvd) {
 
     if (vGridGroup) {
         var gridHtml = '';
+        // 시간 라벨 후보: 정각/30분 봉 + 첫 봉. 라벨 폭(8.5px monospace "HH:MM"
+        // ≈ 26px)보다 간격이 좁으면 건너뛰어 겹침을 막는다 (1H 야간 16봉이면
+        // 전 봉이 정각이라 라벨이 뭉개졌음). 그리드 선은 후보 전부 유지.
+        var labelCands = [];
         bars.forEach(function(b, i) {
             var tStr = formatEtTime(b.t);
             var mins = tStr.split(':')[1];
             var isHalfHour = (mins === '00' || mins === '30');
-            if (isHalfHour) {
+            if (isHalfHour || i === 0) {
                 var gx = xStart + (i + 0.5) * stepX;
-                gridHtml += '<line x1="' + gx.toFixed(1) + '" y1="' + yTop.toFixed(1) + '" x2="' + gx.toFixed(1) + '" y2="' + yZero.toFixed(1) + '" stroke="rgba(71, 85, 105, 0.35)" stroke-width="1" stroke-dasharray="2,3" />';
-                gridHtml += '<text x="' + gx.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="middle">' + escHtml(tStr) + '</text>';
+                if (isHalfHour) {
+                    gridHtml += '<line x1="' + gx.toFixed(1) + '" y1="' + yTop.toFixed(1) + '" x2="' + gx.toFixed(1) + '" y2="' + yZero.toFixed(1) + '" stroke="rgba(71, 85, 105, 0.35)" stroke-width="1" stroke-dasharray="2,3" />';
+                }
+                labelCands.push({ x: gx, t: tStr });
             }
         });
         // 우측 끝 라벨은 실제 마지막 봉 종료 시각 (장중이면 현재 봉 끝,
         // 마감 후면 16:00/조기폐장 13:00이 자동으로 찍힌다 — 하드코딩 금지)
         var tfMins = { '1m': 1, '5m': 5, '10m': 10, '15m': 15, '30m': 30, '1h': 60 }[currentCvdTf] || 10;
         var endLabel = formatEtTime(lastBar.t + tfMins * 60);
+        var LABEL_W = 26, LABEL_GAP = 34; // 라벨 폭 + 최소 여백 (viewBox 단위)
+        var keptLabels = [];
+        labelCands.forEach(function(c) {
+            if (!keptLabels.length || c.x - keptLabels[keptLabels.length - 1].x >= LABEL_GAP) {
+                keptLabels.push(c);
+            }
+        });
+        // 끝 라벨(우측 정렬, [xEnd-LABEL_W, xEnd] 차지)과 겹치는 직전 라벨 생략
+        while (keptLabels.length &&
+               keptLabels[keptLabels.length - 1].x + LABEL_W / 2 > xEnd - LABEL_W - 2) {
+            keptLabels.pop();
+        }
+        keptLabels.forEach(function(c, idx) {
+            // 첫 라벨이 왼쪽 축 밖으로 나가면 start 정렬로 안쪽에 붙인다
+            var anchor = (idx === 0 && c.x - LABEL_W / 2 < xStart) ? 'start' : 'middle';
+            var tx = anchor === 'start' ? xStart : c.x;
+            gridHtml += '<text x="' + tx.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="8.5" font-family="monospace" text-anchor="' + anchor + '">' + escHtml(c.t) + '</text>';
+        });
         gridHtml += '<line x1="' + xEnd.toFixed(1) + '" y1="' + yTop.toFixed(1) + '" x2="' + xEnd.toFixed(1) + '" y2="' + yZero.toFixed(1) + '" stroke="rgba(71, 85, 105, 0.35)" stroke-width="1" stroke-dasharray="2,3" />';
-        gridHtml += '<text x="' + xEnd.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="end">' + escHtml(endLabel) + '</text>';
+        gridHtml += '<text x="' + xEnd.toFixed(1) + '" y="' + (yZero + 13).toFixed(1) + '" fill="#94a3b8" font-size="8.5" font-family="monospace" text-anchor="end">' + escHtml(endLabel) + '</text>';
         // CVD 우측 축 라벨 (CVD 라인은 자체 스케일로 정규화 — 좌측 볼륨 축과 무관)
         var yForCvd = function(cv) { return yZero - (((cv - minCvd) / cvdSpan) * (chartH * 0.82) + chartH * 0.08); };
         var midCvd = (maxCvd + minCvd) / 2;
