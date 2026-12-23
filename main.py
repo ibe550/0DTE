@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v17"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v17 2026-12-23 (IV Rank 쓰기 성공 시에만 캐시·rank 클램프·OAuth state KV 오류 fail-closed·공유 캐시 구토큰 반환 방지·거래량 게이지 마감 상한·예산 소진 후 제출 생략·휴장일 세션일 절단)
+DASHBOARD_VERSION = "dashboard-v18"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v18 2026-12-23 (rev-inv kv_claim 1회화·BVC 메모 최신 1벌·토큰 중복 분기/원자 읽기·무발표일 OpEx·레벨 기준일 라벨)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -1419,8 +1419,15 @@ def get_schwab_token(force_refresh=False):
                 # 락을 잡은 사이 다른 스레드가 더 새 토큰으로 _TOKEN을
                 # 올렸으면(kv_exp-30 <= _TOKEN["exp"]) 읽어 둔 구 kv_access가
                 # 아니라 현행 _TOKEN["value"]를 반환한다.
-                _cur = _TOKEN["value"]
-                if _cur and _TOKEN["exp"] >= kv_exp - 30 and not _token_is_dead(_cur):
+                # value/exp 쌍은 락 안에서 한 번에 읽는다 — 락 밖에서
+                # 따로 읽으면 경합 시 새 value에 옛 exp가 붙은 판정이 된다.
+                _cur, _cur_exp = None, 0.0
+                if _TOKEN_LOCK.acquire(timeout=1):
+                    try:
+                        _cur, _cur_exp = _TOKEN["value"], _TOKEN["exp"]
+                    finally:
+                        _TOKEN_LOCK.release()
+                if _cur and _cur_exp >= kv_exp - 30 and not _token_is_dead(_cur):
                     return _cur, "연결됨 (공유 캐시)"
                 if kv_access and not _token_is_dead(kv_access):
                     return kv_access, "연결됨 (공유 캐시)"
@@ -1486,20 +1493,12 @@ def get_schwab_token(force_refresh=False):
                 _kv_cur = kv_get(KV_KEY_ACCESS)
                 _kv_exp_raw = kv_get(KV_KEY_ACCESS_EXP)
                 _kv_exp = num(_kv_exp_raw) if _kv_exp_raw is not KV_ERROR else None
-                if (_kv_cur is not KV_ERROR and _kv_cur and _kv_cur == token
+                if (_kv_cur is not KV_ERROR and _kv_cur
                         and not _token_is_dead(_kv_cur)
                         and _kv_exp and time.time() < _kv_exp - 30):
-                    # KV 현행 토큰이 우리 토큰과 같다 — 다른 인스턴스가 같은
-                    # 토큰을 더 큰 exp로 먼저 저장해 CAS만 거절된 경우다.
-                    # 로컬을 비우고 에러를 내지 말고 그대로 반환한다.
-                    with _TOKEN_LOCK:
-                        if not _token_is_dead(_kv_cur):
-                            _TOKEN["value"] = _kv_cur
-                            _TOKEN["exp"] = _kv_exp - 30
-                    return _kv_cur, "연결됨 (공유 캐시)"
-                if (_kv_cur is not KV_ERROR and _kv_cur and _kv_cur != token
-                        and not _token_is_dead(_kv_cur)
-                        and _kv_exp and time.time() < _kv_exp - 30):
+                    # KV 현행 토큰으로 교체해 반환한다. 우리 토큰과 같은
+                    # 경우(다른 인스턴스가 같은 토큰을 더 큰 exp로 먼저
+                    # 저장해 CAS만 거절)도 로컬을 비우지 않고 그대로 쓴다.
                     with _TOKEN_LOCK:
                         if not _token_is_dead(_kv_cur):
                             _TOKEN["value"] = _kv_cur
@@ -1757,8 +1756,13 @@ def _compute_levels(spx_p, es_p, spy_1h_candles, es_10m_candles, ratio, now_et, 
     전종(prev_close)은 Schwab $SPX 호가의 전일 종가(spx_prev_close)를 우선 사용
     (2026-11-24: SPY 종가 × 비율은 비율 근사 오차로 ~3pt 빗나감 — 11/24에 7,240.2 vs 실제 7,237.17).
     spx_prev_close가 없으면 기존 SPY × 비율로 폴백. 전고/전저는 SPY 유래 유지."""
+    # overnight_date/prev_date: 각 레벨의 기준일 (표시 라벨용). 마감 후
+    # ~18:00 구간에는 prev_*가 방금 닫힌 오늘 세션, overnight_*는 지난 밤
+    # 세션이라 기준일이 하루 차이 난다 — 의도된 세션 전환이지만 라벨에
+    # 날짜가 없으면 같은 날 레벨로 오해하기 쉬워 기준일을 함께 내린다.
     out = {"available": False, "overnight_high": None, "overnight_low": None,
-           "prev_high": None, "prev_low": None, "prev_close": None}
+           "prev_high": None, "prev_low": None, "prev_close": None,
+           "overnight_date": None, "prev_date": None}
     # SPY 1h 날짜별 세션 (전일 고/저 + 베이시스 앵커 폴백 공용)
     _spy_by_date = {}
     try:
@@ -1785,6 +1789,8 @@ def _compute_levels(spx_p, es_p, spy_1h_candles, es_10m_candles, ratio, now_et, 
             else:
                 on_sess, _, _ = get_overnight_session(es_10m_candles, now_et)
             if on_sess:
+                out["overnight_date"] = datetime.fromtimestamp(
+                    on_sess[0]["t"], ET).date().isoformat()
                 es_hi = max(c["h"] for c in on_sess)
                 es_lo = min(c["l"] for c in on_sess)
                 # 베이시스 고정 (감사 N5): 장전에는 SPX 호가가 전일 종가에 멈춰
@@ -1866,6 +1872,7 @@ def _compute_levels(spx_p, es_p, spy_1h_candles, es_10m_candles, ratio, now_et, 
                 _lv_anchor_close = pb[-1]["c"] * ratio
                 if len(priors) >= 2:
                     _lv_prior_close = by_date[priors[-2]][-1]["c"] * ratio
+                out["prev_date"] = priors[-1].isoformat()
                 out["prev_high"] = round(max(c["h"] for c in pb) * ratio, 1)
                 out["prev_low"] = round(min(c["l"] for c in pb) * ratio, 1)
                 out["prev_close"] = round(_lv_anchor_close, 1)
@@ -1887,7 +1894,9 @@ def _compute_levels(spx_p, es_p, spy_1h_candles, es_10m_candles, ratio, now_et, 
         elif _lv_anchor_close is not None and _lv_prior_close is not None:
             if abs(_spc - _lv_anchor_close) <= abs(_spc - _lv_prior_close):
                 out["prev_close"] = round(_spc, 1)
-    out["available"] = any(v is not None for k, v in out.items() if k != "available")
+    out["available"] = any(out[k] is not None for k in
+                           ("overnight_high", "overnight_low",
+                            "prev_high", "prev_low", "prev_close"))
     return out
 
 
@@ -3161,6 +3170,34 @@ def _opex_info(target_date):
     return ("quad" if is_quad else "monthly", is_quad)
 
 
+def _opex_item(target, is_tomorrow, now_ts):
+    """OpEx 표시 항목 (날짜 계산만으로 판정 — 캘린더 조회와 무관).
+    무발표일·캘린더 실패 조기 반환 경로에서도 빠지지 않게 빌더로 분리."""
+    _opex = _opex_info(target)
+    if not _opex:
+        return None
+    _kind, _is_quad = _opex
+    _close_min = _market_close_min(target)
+    _close_ts = ET.localize(datetime(target.year, target.month, target.day,
+                                     _close_min // 60, _close_min % 60)).timestamp()
+    _prefix = f"[{target.strftime('%m/%d')}] " if is_tomorrow else ""
+    if _is_quad:
+        _title = f"{_prefix}쿼드러플 위칭 (Quad Witching)"
+        _title_en = "Quadruple Witching"
+        _sentence = "지수 선물·지수 옵션·주식 옵션·단일주식 선물 동시 만기 — 거래량·변동성 확대 주의. 마감 1시간 헤지 물량 주의."
+    else:
+        _title = f"{_prefix}월간 옵션 만기일 (OpEx)"
+        _title_en = "Monthly Options Expiration"
+        _sentence = "SPX·주식 월간 옵션 만기 — 마감 1시간 헤지 물량 주의, 지수 피닝 가능."
+    return {
+        "title": _title, "title_en": _title_en,
+        "time": f"{_close_min // 60:02d}:{_close_min % 60:02d} ET",
+        "ts": _close_ts, "passed": (_close_ts <= now_ts), "has_actual": False,
+        "impact": "High", "actual": None, "forecast": None, "previous": None,
+        "eval_tag": None, "eval_tone": None, "eval_sentence": _sentence,
+    }
+
+
 def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
     def _econ_fetch(key, ttl, fn, stale_age):
         # deadline이 있으면 잔여 시간 안에서만 기다린다. 잔여 0.6초에
@@ -3206,7 +3243,9 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
     flash_news = flash_news or []
     now_ts = now_et.timestamp()
     if not events:
-        return {"items": [], "flash_news": flash_news, "source": "N/A", "error": "경제 캘린더 조회 실패"}
+        _op = _opex_item(now_et.date(), False, now_ts)
+        return {"items": [_op] if _op else [], "flash_news": flash_news,
+                "source": "N/A", "error": "경제 캘린더 조회 실패"}
 
     today = now_et.date()
 
@@ -3230,10 +3269,15 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
             target_items = tomorrow_items
             is_tomorrow = True
         else:
-            # 내일 일정 없음 — 빈 목록 반환 (오늘 일정으로 되돌아가지 않고, 그다음날도 끌어오지 않음)
-            return {"items": [], "flash_news": flash_news, "source": "공식 캘린더 + Flash 속보 엔진",
-                    "error": None, "target_date": tomorrow.isoformat(), "is_tomorrow": True,
-                    "empty_note": f"{tomorrow.strftime('%m/%d')} 일정 없음 (무발표일)"}
+            # 내일 일정 없음 — 빈 목록 반환 (오늘 일정으로 되돌아가지 않고, 그다음날도 끌어오지 않음).
+            # 단 OpEx는 캘린더에 없는 날짜 판정이라 무발표일이어도 표시한다.
+            _op = _opex_item(tomorrow, True, now_ts)
+            _ret = {"items": [_op] if _op else [], "flash_news": flash_news,
+                    "source": "공식 캘린더 + Flash 속보 엔진",
+                    "error": None, "target_date": tomorrow.isoformat(), "is_tomorrow": True}
+            if not _op:
+                _ret["empty_note"] = f"{tomorrow.strftime('%m/%d')} 일정 없음 (무발표일)"
+            return _ret
 
     # 장중(16:00 ET 이전)이거나 미래 일정이 전혀 없을 때만 당일 이벤트 노출
     if not target_items:
@@ -3264,29 +3308,9 @@ def get_today_econ_events(now_et, spy_5m_candles, ratio, deadline=None):
 
     # 옵션 만기일 (OpEx) — 날짜 계산만으로 판정, ForexFactory에 없음 (2026-11-16, James 요청).
     # 대상일(오늘, 또는 마감 이후엔 내일)이 월 세 번째 금요일이면 항목 추가.
-    # 3·6·9·12월은 쿼드러플 위칭. ts는 그날 마감 시각으로 잡아 종일 '예정'으로 보인다.
-    _target = tomorrow if is_tomorrow else today
-    _opex = _opex_info(_target)
-    if _opex:
-        _kind, _is_quad = _opex
-        _close_min = _market_close_min(_target)
-        _close_ts = ET.localize(datetime(_target.year, _target.month, _target.day,
-                                         _close_min // 60, _close_min % 60)).timestamp()
-        _prefix = f"[{_target.strftime('%m/%d')}] " if is_tomorrow else ""
-        if _is_quad:
-            _title = f"{_prefix}쿼드러플 위칭 (Quad Witching)"
-            _title_en = "Quadruple Witching"
-            _sentence = "지수 선물·지수 옵션·주식 옵션·단일주식 선물 동시 만기 — 거래량·변동성 확대 주의. 마감 1시간 헤지 물량 주의."
-        else:
-            _title = f"{_prefix}월간 옵션 만기일 (OpEx)"
-            _title_en = "Monthly Options Expiration"
-            _sentence = "SPX·주식 월간 옵션 만기 — 마감 1시간 헤지 물량 주의, 지수 피닝 가능."
-        out_items.append({
-            "title": _title, "title_en": _title_en, "time": f"{_close_min // 60:02d}:{_close_min % 60:02d} ET",
-            "ts": _close_ts, "passed": (_close_ts <= now_ts), "has_actual": False,
-            "impact": "High", "actual": None, "forecast": None, "previous": None,
-            "eval_tag": None, "eval_tone": None, "eval_sentence": _sentence,
-        })
+    _op = _opex_item(tomorrow if is_tomorrow else today, is_tomorrow, now_ts)
+    if _op:
+        out_items.append(_op)
         out_items.sort(key=lambda x: x["ts"])
 
     return {"items": out_items, "flash_news": flash_news, "source": "공식 캘린더 + Flash 속보 엔진", "error": None,
@@ -3531,7 +3555,7 @@ def _get_base_raw(token, ssym, freq):
     return cached(f"base_raw:{ssym}:{freq}", 5, load)
 
 
-_BVC_MEMO = {}  # (ssym, freq, days, fetched_at) -> BVC 적용 완료 리스트
+_BVC_MEMO = {}  # (ssym, freq, days) -> (fetched_at, BVC 적용 완료 리스트) 최신 1벌만
 _BVC_MEMO_LOCK = threading.Lock()
 
 
@@ -3543,11 +3567,14 @@ def get_base_candles(token, ssym, freq, days):
     # BVC 공유: 1h·30m·10m이 같은 5일치 원본을 쓰는데 호출마다
     # apply_bvc를 다시 돌리던 낭비 제거. 같은 원본(fetched_at 동일)에
     # 대한 결과만 공유하고, 반환은 복사본이라 호출부 변형이 새지 않는다.
-    _mk = (ssym, freq, days, fetched_at)
+    # 키에 fetched_at을 넣으면 5초마다 새 스냅샷이 쌓여 5일치 1분봉
+    # 리스트가 최대 32벌까지 메모리에 남는다. 키는 (ssym, freq, days)로
+    # 고정하고 값의 fetched_at이 같은 원본일 때만 재사용, 아니면 덮어쓴다.
+    _mk = (ssym, freq, days)
     with _BVC_MEMO_LOCK:
         _memo = _BVC_MEMO.get(_mk)
-    if _memo is not None:
-        return [dict(c) for c in _memo] or None
+    if _memo is not None and _memo[0] == fetched_at:
+        return [dict(c) for c in _memo[1]] or None
     if days and days < _BASE_DAYS:
         # Schwab period=days는 달력 48시간이 아니라 최근 days 거래일을
         # 돌려준다. 초 단위로 자르면 월요일 장전(금요일 세션이 48시간
@@ -3587,9 +3614,8 @@ def get_base_candles(token, ssym, freq, days):
         return None
     apply_bvc(cs)  # BVC 매수/매도 분류 (기존 위크-바디 휴리스틱 대체)
     with _BVC_MEMO_LOCK:
-        _BVC_MEMO[_mk] = cs
-        # 상한 초과 시 전체 clear하면 현재 활성 항목까지 비워져 다음
-        # 폴링이 BVC를 전부 다시 돌린다. 오래된 것부터 퇴출한다.
+        _BVC_MEMO.pop(_mk, None)  # 재삽입으로 최신 순서 유지 (활성 키 퇴출 방지)
+        _BVC_MEMO[_mk] = (fetched_at, cs)
         while len(_BVC_MEMO) > 32:
             _BVC_MEMO.pop(next(iter(_BVC_MEMO)))
     return [dict(c) for c in cs]
@@ -4881,6 +4907,7 @@ def _em_today(gex, now_et):
 
 _REV_LATCH_MEM = {}  # {sess_date: flips} KV 오류 시 덮어쓰기 방지용 사본
 _REV_INV_MEM = set()  # 무효화된 전환 키 — KV 순단 시 confirmed 부활 방지
+_REV_INV_KV_DONE = set()  # KV 반영이 확인된 무효 키 — 매 폴링 kv_claim 반복 방지
 
 
 def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et, econ_events, em_pt=None):
@@ -5273,6 +5300,7 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
                 elif _inv_raw:
                     invalidated = True
                     _REV_INV_MEM.add(_inv_key)
+                    _REV_INV_KV_DONE.add(_inv_key)  # KV에 이미 있음 — 재선점 불필요
 
     if last_flip and recent and not invalidated and not inv_unknown:
         out["state"] = "confirmed"
@@ -5341,8 +5369,21 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
     if invalidated and last_flip:
         ikey = f"rev-inv:{sess_date}:{last_flip['at']}:{last_flip['to']}"
         _REV_INV_MEM.add(ikey)
-        if KV_AVAILABLE:
-            kv_claim(ikey, 36 * 3600)
+        # KV 반영이 확인된 키는 다시 선점하지 않는다. 예전에는 가격이
+        # 이탈 상태를 유지하는 한 매 폴링(수 초 간격)마다 SET NX가
+        # 나가 KV 쓰기 쿼터를 계속 소모했다. 선점 결과 True(내가 씀)·
+        # False(이미 있음) 모두 반영 확인이라 done에 넣고, None(KV 오류)
+        # 일 때만 다음 폴링에 재시도한다.
+        if KV_AVAILABLE and ikey not in _REV_INV_KV_DONE:
+            if kv_claim(ikey, 36 * 3600) is not None:
+                _REV_INV_KV_DONE.add(ikey)
+        # 날짜가 지난 키는 세트에서 정리 (인스턴스 장기 가동 시 누적 방지)
+        if len(_REV_INV_MEM) > 128 or len(_REV_INV_KV_DONE) > 128:
+            _today_tag = f":{sess_date}:"
+            _REV_INV_MEM.intersection_update(
+                {k for k in _REV_INV_MEM if _today_tag in k})
+            _REV_INV_KV_DONE.intersection_update(
+                {k for k in _REV_INV_KV_DONE if _today_tag in k})
         _age = now_min - last_flip["end_min"] if last_flip.get("end_min") is not None else None
         if _age is not None and _age <= 60 and (last_flip.get("reproduced") or _age <= 20):
             out["new_invalidation"] = {"at": last_flip["at"], "to": last_flip["to"],
