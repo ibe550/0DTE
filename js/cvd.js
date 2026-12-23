@@ -10,7 +10,7 @@ function cvdApiUrl() {
 // escHtml(utils.js) 로드 순서 의존 제거: 없으면 자체 구현으로 폴백하고,
 // 숫자 등 비문자열도 String 변환 후 이스케이프한다.
 function escHtml(s) {
-    if (typeof escapeHtml === 'function') return escHtml(s);
+    if (typeof escapeHtml === 'function') return escapeHtml(s);
     if (s === null || s === undefined) return '';
     return String(s).replace(/[&<>"']/g, function(c) {
         return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -382,7 +382,7 @@ function renderCvdDirect(cvd) {
     var vGridGroup = document.getElementById('cvd-vertical-grids');
     if (vGridGroup) vGridGroup.innerHTML = '';
 
-    var xStart = 36, xEnd = 585, yTop = 24, yZero = 130;
+    var xStart = 40, xEnd = 480, yTop = 20, yZero = 110;
     var staticLines = [];
     // 축 선은 명시 클래스(cvd-axis-line)로만 찾는다 — 범례용 line이 추가돼도
     // 축 좌표가 엉뚱하게 잡히지 않게. 클래스가 없으면 옛 휴리스틱으로 폴백.
@@ -404,10 +404,10 @@ function renderCvdDirect(cvd) {
         });
         var topLn = staticLines[0];
         var botLn = staticLines[staticLines.length - 1];
-        xStart = parseFloat(topLn.getAttribute('x1')) || 36;
-        xEnd = parseFloat(topLn.getAttribute('x2')) || 585;
-        yTop = parseFloat(topLn.getAttribute('y1')) || 24;
-        yZero = parseFloat(botLn.getAttribute('y1')) || 130;
+        xStart = parseFloat(topLn.getAttribute('x1')) || 40;
+        xEnd = parseFloat(topLn.getAttribute('x2')) || 480;
+        yTop = parseFloat(topLn.getAttribute('y1')) || 20;
+        yZero = parseFloat(botLn.getAttribute('y1')) || 110;
     }
 
     var chartW = xEnd - xStart;
@@ -522,9 +522,13 @@ function initCvdInteraction() {
     function inspectAt(clientX) {
         if (!cvdBarsCache || !cvdBarsCache.bars || !cvdBarsCache.bars.length) return;
         var rect = svg.getBoundingClientRect();
-        // SVG 전체 너비가 아니라 실제 그리기 구간(xStart~xEnd, viewBox 좌표) 기준
-        var vbW = (svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width) || 500;
-        var plotX = (clientX - rect.left) / rect.width * vbW;
+        // preserveAspectRatio 기본값(xMidYMid meet): 비율이 다르면 레터박스 여백이
+        // 생기므로 실제 그려진 콘텐츠 영역 기준으로 viewBox 좌표로 변환한다.
+        var vbW = (svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width) || 540;
+        var vbH = (svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.height) || 134;
+        var scale = Math.min(rect.width / vbW, rect.height / vbH) || 1;
+        var offsetX = (rect.width - vbW * scale) / 2;
+        var plotX = (clientX - rect.left - offsetX) / scale;
         var x0 = cvdBarsCache.xStart, x1 = cvdBarsCache.xEnd;
         var relX = (plotX - x0) / ((x1 - x0) || 1);
         var idx = Math.min(cvdBarsCache.bars.length - 1, Math.max(0, Math.floor(relX * cvdBarsCache.bars.length)));
