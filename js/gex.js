@@ -518,12 +518,8 @@ function expiryCountdownText(expiration, nowMs) {
 function _gSetMarker(id, show, leftPct) {
     const el = _g$(id);
     if (!el) return;
-    if (show) {
-        el.style.display = (id === 'marker-current') ? '' : 'block';
-        if (typeof leftPct === 'number') el.style.left = `${leftPct}%`;
-    } else {
-        el.style.display = 'none';
-    }
+    el.classList.toggle('hidden', !show);
+    if (show && typeof leftPct === 'number') el.style.left = `${leftPct}%`;
 }
 function _gClearEmBar() {
     const emBar = _g$('em-range-bar');
