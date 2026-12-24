@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v29"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v29 2026-12-24 (장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v30"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v30 2026-12-24 (장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -6535,7 +6535,7 @@ def _regime_msg(result, inp, now_et, accuracy_text=None):
         rows.append(("데이터 부족", ", ".join(result["missing"])))
     rows.append(("참고", accuracy_text or _regime_accuracy_text([])))
     return _tg_msg(
-        f"🧭 오늘 장세 흐름 · {now_et.strftime('%H:%M')} ET",
+        f"🧭 오늘 장세 흐름 · {now_et.strftime('%H:%M')} ET (최근 5일 기준)",
         rows)
 
 
