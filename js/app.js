@@ -185,11 +185,11 @@ function renderReversal(r) {
             r.new_dir === 'up' ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'],
     };
     const b = B[r.state] || ['--', 'bg-slate-800 text-slate-300'];
-    badge.innerText = b[0]; badge.className = `text-[10px] sm:text-xs font-black px-1.5 py-0.5 rounded ${b[1]}`;
+    badge.innerText = b[0]; badge.className = `text-[11px] sm:text-[13px] font-black px-2 py-0.5 rounded ${b[1]}`;
     const chip = (label, v) => {
-        if (v === true) return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">✓ ${escapeHtml(label)}</span>`;
-        if (v === false) return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">✕ ${escapeHtml(label)}</span>`;
-        return `<span class="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-slate-600 border border-dashed border-slate-800">… ${escapeHtml(label)}</span>`;
+        if (v === true) return `<span class="text-[10px] sm:text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-950 text-emerald-200 border border-emerald-700">✓ ${escapeHtml(label)}</span>`;
+        if (v === false) return `<span class="text-[10px] sm:text-[11px] font-bold px-2 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-600">✕ ${escapeHtml(label)}</span>`;
+        return `<span class="text-[10px] sm:text-[11px] font-bold px-2 py-0.5 rounded bg-slate-900 text-slate-400 border border-dashed border-slate-600">… ${escapeHtml(label)}</span>`;
     };
     const s = r.signals || {};
     $('rev-sigs').innerHTML = chip('VWAP 반대 마감', s.vwap) + chip('구조 방어선 돌파', s.orr) + chip('CVD 반전', s.cvd);
