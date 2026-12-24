@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v22"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v22 2026-12-23 (대형주 뉴스 자체 감시 속보 알람: 30분 신선도·재료 키워드 필터·해시 중복 방지·종목 2시간 쿨다운)
+DASHBOARD_VERSION = "dashboard-v24"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v24 2026-12-23 (속보 쿨다운 KV 기준 정렬·최우선 발송 시 KV 쿨다운 갱신, 헤드라인 나이 문구 파라미터화, auth:last 백그라운드 기록, 속보 등락률 캐시 미스 보충, 키워드 매칭 길이 상한, logout/admin async KV threadpool; v23 속보 키워드 동사형·문맥 좁히기·최우선 우회·login threadpool·캘린더 캐시·CVD 보정 축소 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -27,6 +27,7 @@ import requests
 from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("dashboard")
@@ -708,8 +709,25 @@ def _good_friday(year):
     return easter - timedelta(days=2)
 
 
+_MARKET_HOLIDAYS_CACHE = {}  # year -> frozenset (봉마다 재계산 방지)
+
+
 def _market_holidays(year):
-    """해당 연도 NYSE 휴장일 집합 (관측일 기준)."""
+    """해당 연도 NYSE 휴장일 집합 (관측일 기준). 연도별 메모이즈 —
+    aggregate_candles 등이 봉마다 _is_market_holiday를 불러 부활절
+    계산·집합 생성이 폴링마다 수만 번 반복되던 것을 막는다.
+    반환은 frozenset이라 호출자가 바꿔도 캐시가 오염되지 않는다."""
+    _hit = _MARKET_HOLIDAYS_CACHE.get(year)
+    if _hit is not None:
+        return _hit
+    _days = _market_holidays_compute(year)
+    if len(_MARKET_HOLIDAYS_CACHE) > 8:
+        _MARKET_HOLIDAYS_CACHE.clear()
+    _MARKET_HOLIDAYS_CACHE[year] = _days
+    return _days
+
+
+def _market_holidays_compute(year):
     from datetime import date as _date
     # 신년: 토요일이면 전년 12/31 대체 휴장이 없다 (NYSE Rule 7.2 예외 —
     # 회계연도 말일. 2028-01-01 토요일 → 2027-12-31 정상 개장).
@@ -730,7 +748,7 @@ def _market_holidays(year):
     }
     # 다음 해 신년이 일요일이면 관측일이 그 해 1/2라 이 해 집합에
     # 들어갈 일이 없고, 토요일이면 대체 휴장이 없으므로 추가하지 않는다.
-    return days
+    return frozenset(days)
 
 
 def _is_market_holiday(d=None):
@@ -742,12 +760,28 @@ def _is_market_holiday(d=None):
     return d in _market_holidays(d.year)
 
 
+_MARKET_CLOSE_MIN_CACHE = {}  # date -> 마감 분 (봉마다 재계산 방지)
+
+
 def _market_close_min(d=None):
-    """정규장 마감 시각(분). 조기폐장일 13:00=780, 평소 16:00=960 (감사 A5)."""
+    """정규장 마감 시각(분). 조기폐장일 13:00=780, 평소 16:00=960 (감사 A5).
+    날짜별 메모이즈 — 봉 단위 호출이 많아 캐시 없이는 조기폐장 집합
+    생성이 폴링마다 반복된다."""
     if d is None:
         d = datetime.now(ET).date()
     elif hasattr(d, "hour"):
         d = d.date()
+    _hit = _MARKET_CLOSE_MIN_CACHE.get(d)
+    if _hit is not None:
+        return _hit
+    _val = _market_close_min_compute(d)
+    if len(_MARKET_CLOSE_MIN_CACHE) > 64:
+        _MARKET_CLOSE_MIN_CACHE.clear()
+    _MARKET_CLOSE_MIN_CACHE[d] = _val
+    return _val
+
+
+def _market_close_min_compute(d):
     from datetime import date as _date
     early = set()
     # 추수감사절 다음날
@@ -2663,13 +2697,13 @@ def _build_overnight(now_et, es_price, deadline=None):
         # 종목은 _cache_peek가 매번 실패하고 폴링마다 풀에 제출됐다.
         _hfuts = {}
         for sym, name, _q in _cand:
-            _hit, _val = _leader_headline_peek(sym, "12h")
+            _hit, _val = _leader_headline_peek(sym, "12h", max_age_h=12)
             if _hit:
                 _hfuts[sym] = ("val", _val)
             elif _remain() <= 0.2:
                 _hfuts[sym] = ("val", None)
             else:
-                _hfuts[sym] = ("fut", _ext_submit(_leader_headline, sym, [name], "12h"))
+                _hfuts[sym] = ("fut", _ext_submit(_leader_headline, sym, [name], "12h", 12))
         for sym, name, q in _cand:
             hl = _resolve(_hfuts.get(sym))
             if hl:
@@ -2960,15 +2994,33 @@ def _yahoo_leader(sym, premarket=False):
                              headers=HEADERS, timeout=4)
             res = ((r.json().get("chart", {}).get("result") or [{}])[0] or {})
             meta = res.get("meta") or {}
-            # 기준가는 전일 종가 우선. regularMarketPrice는 장전 중에만 어제
-            # 종가이고 개장 후에는 현재가라 등락이 ~0%로 죽는다.
-            ref = num(meta.get("previousClose") or meta.get("chartPreviousClose")
+            # 기준가 순서 (2026-12-23 실조회 확인): intraday 메타의
+            # previousClose는 직전 세션 종가다 (장 마감 후 조회에서
+            # previousClose=전일 종가, regularMarketPrice=당일 종가로
+            # 확인). 장전에는 previousClose가 어제 종가라 1순위.
+            # regularMarketPrice는 장전 중 어제 종가지만 조회가 개장
+            # 직후로 밀리면 현재가가 돼 등락이 ~0%로 죽으므로 2순위.
+            # chartPreviousClose는 차트 구간 시작 직전 종가라 range
+            # 창이 어제 세션으로 잡히는 새벽 조회에서 그저께 종가가
+            # 될 수 있어 쓰지 않는다 (AVGO 오표시와 같은 함정).
+            ref = num(meta.get("previousClose")
                       or meta.get("regularMarketPrice"))
-            closes = [c for c in (((res.get("indicators", {}) or {}).get("quote") or [{}])[0] or {}).get("close") or []
-                      if c is not None]
-            if not closes or ref is None or ref == 0:
+            _closes = (((res.get("indicators", {}) or {}).get("quote") or [{}])[0] or {}).get("close") or []
+            _stamps = res.get("timestamp") or []
+            px = px_ts = None
+            for _i in range(len(_closes) - 1, -1, -1):
+                if _closes[_i] is not None:
+                    px = _closes[_i]
+                    px_ts = _stamps[_i] if _i < len(_stamps) else None
+                    break
+            if px is None or ref is None or ref == 0:
                 return None
-            px = closes[-1]
+            # 마지막 봉이 오늘(ET) 봉이 아니면 어제 세션 데이터다 —
+            # 어제 등락을 장전 등락으로 띄우지 않게 버린다.
+            if px_ts is not None:
+                _today = datetime.now(ET).date()
+                if datetime.fromtimestamp(px_ts, ET).date() != _today:
+                    return None
             return {"price": px, "pct": round((px - ref) / ref * 100, 2)}
         r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=1d",
                          headers=HEADERS, timeout=4)
@@ -2990,7 +3042,10 @@ _HL_ERR_TTL = 90.0   # 조회 오류는 '뉴스 없음'과 분리해 짧게만 �
 _HL_KEY_LOCKS = {}   # single-flight: 같은 키 동시 미스 시 RSS 1회만
 
 
-def _leader_headline(sym, names, window="2h", max_age_h=12):
+_LEADER_HEADLINE_MAX_AGE_H = 2  # 가격 알람 헤드라인 신선도 기준(시간) — 조회·문구 공유
+
+
+def _leader_headline(sym, names, window="2h", max_age_h=2):
     """해당 종목 관련 헤드라인 1건 (Google News RSS). 발행 시각(pubDate)을
     파싱해 max_age_h보다 오래된 뉴스는 제외한다 (감사 사소 3 — 어제 뉴스로
     오늘 등락을 설명하는 알람 방지). 반환에 age_h 포함.
@@ -3017,7 +3072,7 @@ def _leader_headline(sym, names, window="2h", max_age_h=12):
         return _res
 
 
-def _leader_headline_peek(sym, window="2h", max_age_h=12):
+def _leader_headline_peek(sym, window="2h", max_age_h=2):
     """네거티브 캐시 포함 선확인. (히트 여부, 값) — 히트인데 None이면
     '뉴스 없음'이 캐시된 상태라 제출 자체가 낭비다. 바깥 cached()
     래퍼는 None을 저장하지 못해 이 구분을 못 한다."""
@@ -3028,7 +3083,7 @@ def _leader_headline_peek(sym, window="2h", max_age_h=12):
     return False, None
 
 
-def _leader_headline_fetch(sym, names, window="2h", max_age_h=12):
+def _leader_headline_fetch(sym, names, window="2h", max_age_h=2):
     try:
         en = LEADER_EN_NAMES.get(sym)
         terms = [sym] + ([en] if en else list(names))
@@ -3072,7 +3127,8 @@ def _leader_headline_fetch(sym, names, window="2h", max_age_h=12):
 _LAST_LEADER_TG = {}
 
 
-def send_telegram_leader_alert(sym, name, pct, hl, spx_p):
+def send_telegram_leader_alert(sym, name, pct, hl, spx_p,
+                               max_age_h=_LEADER_HEADLINE_MAX_AGE_H):
     """대형주 뉴스 텔레그램. 방향 라벨만 표시하고 매매 권유는 하지 않는다."""
     if _is_market_holiday():
         return {"status": "skipped", "reason": "휴장일"}
@@ -3100,7 +3156,7 @@ def send_telegram_leader_alert(sym, name, pct, hl, spx_p):
         msg = _tg_msg(
             f"{arrow} 대형주 {move} · 원인 미확인 · {now_str} ET",
             [("종목", f"{sym} ({name}) {pct:+.1f}%"),
-             ("뉴스", "최근 2시간 내 헤드라인 없음"),
+             ("뉴스", f"최근 {max_age_h:g}시간 내 헤드라인 없음"),
              ("SPX", price_str)],
         )
     results = _tg_send(token, chat_ids, msg, timeout=10)
@@ -3153,10 +3209,12 @@ def _check_leader_news(spx_p, now_et):
                 continue
             # 헤드라인도 데드라인 안에서만 기다린다 (네거티브/긍정 캐시
             # 히트면 즉시 반환, 미스면 풀에서 백그라운드로 채워짐)
-            _hit, hl = _leader_headline_peek(sym, "2h", max_age_h=2)
+            _hit, hl = _leader_headline_peek(sym, "2h",
+                                              max_age_h=_LEADER_HEADLINE_MAX_AGE_H)
             if not _hit:
-                hl = _wait(_ext_submit(_leader_headline, sym, [name], "2h", 2))
-            if hl and hl.get("age_h") is not None and hl["age_h"] > 2:
+                hl = _wait(_ext_submit(_leader_headline, sym, [name], "2h",
+                                       _LEADER_HEADLINE_MAX_AGE_H))
+            if hl and hl.get("age_h") is not None and hl["age_h"] > _LEADER_HEADLINE_MAX_AGE_H:
                 hl = None  # 오래된 헤드라인은 원인으로 붙이지 않음
             claim_val = secrets_lib.token_hex(8)
             claimed = kv_claim(key, 36 * 3600, claim_val) if KV_AVAILABLE else None
@@ -3164,8 +3222,11 @@ def _check_leader_news(spx_p, now_et):
                 _LAST_LEADER_TG[key] = time.time()
                 continue
             _LAST_LEADER_TG[key] = time.time()
-            res = send_telegram_leader_alert(sym, name, q["pct"], hl, spx_p)
-            if res.get("status") == "error":
+            res = send_telegram_leader_alert(sym, name, q["pct"], hl, spx_p,
+                                         max_age_h=_LEADER_HEADLINE_MAX_AGE_H)
+            if res.get("status") in ("error", "skipped"):
+                # skipped(휴장일 등)도 발송된 게 아니다 — sent로 집계하지
+                # 않고 선점을 풀어 다음 기회에 다시 평가한다.
                 _LAST_LEADER_TG.pop(key, None)
                 if claimed:
                     kv_release(key, claim_val)
@@ -3176,7 +3237,7 @@ def _check_leader_news(spx_p, now_et):
                 try:
                     if KV_AVAILABLE:
                         kv_claim(_news_watch_hash_key(sym, hl["title"]), 36 * 3600)
-                    _NEWS_WATCH_HASH_MEM.add(_news_watch_hash_key(sym, hl["title"]))
+                    _news_watch_hash_mem_add(_news_watch_hash_key(sym, hl["title"]))
                 except Exception:
                     logger.warning("leader headline hash claim failed: %s", sym,
                                    exc_info=True)
@@ -3196,6 +3257,7 @@ def _check_leader_news(spx_p, now_et):
 #      놓치는 것보다 스팸이 더 나쁘다)
 #   ③ 같은 헤드라인 해시 KV 원자 선점 (가격 알람과 해시 공유)
 #   ④ 종목당 2시간 쿨다운, 사이클당 최대 2건
+#      (단, 실적·가이던스 변경·거래정지·파산은 쿨다운 우회)
 # 장 마감 후 차단은 _tg_send 게이트, 휴장일은 여기서도 차단한다.
 # check_shock가 정규장만 도므로 장전 뉴스는 개장 직후 30분 안에 든
 # 것만 잡힌다 (새벽 뉴스는 기존 장전 브리핑 몫).
@@ -3205,32 +3267,93 @@ _NEWS_WATCH_MAX_PER_CYCLE = 2
 _NEWS_WATCH_CACHE_TTL = 240.0   # 크론 5분 주기보다 짧게 — 매 사이클 신선 조회
 _NEWS_WATCH_ERR_TTL = 90.0
 
-# 재료성 키워드 (영문 헤드라인 기준). 실적·가이던스·대형 계약·규제
-# 승인/조사/소송·등급변경·수출규제·인수합병·리콜·파업·경영진 교체·
-# 거래정지처럼 주가를 실제로 움직이는 사건만. "deal/partnership/launch"
-# 같은 일상 단어는 오탐이 많아 넣지 않는다.
-_NEWS_WATCH_KEYWORDS = (
-    # 실적·가이던스
-    "earnings", "guidance", "beats estimates", "misses estimates",
-    "raises outlook", "lowers outlook", "cuts outlook", "profit warning",
-    # 대형 계약·수주
-    "contract", "wins order", "supply agreement",
-    # 규제 승인·조사·소송
-    "fda approval", "approved", "clearance", "lawsuit", "sues", "sued",
-    "investigation", "probe", "antitrust", "subpoena", "charged with",
-    "fraud", "export controls", "export restrictions", "sanctions",
-    "tariffs", "ban on",
-    # 등급·목표주가
-    "upgrade", "downgrade", "price target",
+# 재료성 키워드 패턴 (영문 헤드라인 기준). 실적·가이던스·대형 계약·
+# 규제 승인/조사/소송·등급변경·수출규제·인수합병·리콜·파업·경영진
+# 교체·거래정지처럼 주가를 실제로 움직이는 사건만.
+# 설계 원칙 두 가지 (2026-12-23 교차 검증 반영):
+#  ① 동사형 변형(acquires/upgrades/recalls/probes, "raises its
+#     outlook")을 어간 패턴으로 잡는다 — 헤드라인은 3인칭 동사형이
+#     대부분이라 원형만으로는 정작 중요한 뉴스가 조용해진다.
+#  ② 넓은 단어(contract/earnings/approved/price target/strike)는
+#     단독으로 쓰지 않고 문맥을 붙인다 — "contract manufacturer",
+#     "earnings preview", "strike price" 같은 일상 기사 오탐 방지.
+#     James 원칙: 확실한 알람 한 번 > 자주 오는 알람.
+_NEWS_WATCH_PATTERNS = (
+    # 실적·가이던스 (bare "earnings"/"guidance"는 preview 기사 오탐)
+    r"(?:beats?|misses|tops?|topped|exceeds?|falls? short of)"
+    r" (?:\w+ )?(?:estimates|expectations)",
+    r"earnings (?:beat|miss|surprise)",
+    r"(?:raises?|raised|lowers?|lowered|cuts?|cut|slashes?|slashed|"
+    r"withdraws?|withdrew|reaffirms?|issues?|issued)"
+    r" (?:its |the |full-year |fy\d* )?(?:outlook|guidance|forecast)",
+    r"(?:outlook|guidance) (?:raise|raised|cut|lowered|withdrawn)",
+    r"profit warning",
+    # 대형 계약·수주 (bare "contract"는 contract manufacturer 오탐)
+    r"(?:wins?|won|awarded|lands?|landed|secures?|secured|signs?|signed)"
+    r" (?:a |an |the |new |major |multi-year |"
+    r"\$[\d.]+ ?(?:billion|million) )*(?:contract|order)",
+    r"contract (?:win|award)",
+    r"supply agreement",
+    # 규제 승인·조사·소송 (bare "approved"/"clearance" 제외)
+    r"fda (?:approval|approves?|approved|clearance|clears?)",
+    r"(?:approved|approval) by (?:the )?fda",
+    r"regulatory (?:approval|clearance)",
+    r"lawsuits?",
+    r"(?:sues?|sued|suing)",
+    r"(?:investigat(?:es?|ed|ing|ion)|probes?|probed|probing|"
+    r"subpoenas?|subpoenaed)",
+    r"antitrust",
+    r"charged with",
+    r"fraud",
+    r"export (?:controls?|restrictions?|ban)",
+    r"sanctions?",
+    r"(?:imposes?|imposed|announces?|announced|new|higher|raises?|"
+    r"raised|hikes?) (?:\w+ )?tariffs?",
+    r"bans? on",
+    # 등급·목표주가 (bare "price target"은 일상 기사 오탐)
+    r"(?:upgrades?|upgraded|downgrades?|downgraded)",
+    r"(?:raises?|raised|cuts?|cut|lowers?|lowered|hikes?|boosts?|"
+    r"increases?) (?:its |the )?(?:price target|target price)",
+    r"(?:price target|target price) (?:raise|raised|cut|increase|hike)",
     # 인수합병·자본
-    "acquire", "acquisition", "merger", "takeover", "buyout",
-    "buyback", "dividend increase", "dividend cut",
-    # 운영 사건
-    "recall", "strike", "layoffs", "job cuts", "trading halt",
-    "bankruptcy", "resigns", "steps down",
+    r"(?:acquires?|acquired|acquiring|acquisition|mergers?|merges?|"
+    r"merged|takeover|buyout)",
+    r"(?:announces?|announced|authorizes?|authorized|expands?|new|"
+    r"\$[\d.]+ ?(?:billion|million)) (?:[\w$.,]+ ){0,3}buyback",
+    r"(?:raises?|increases?|cuts?|suspends?|suspended) (?:its )?dividend",
+    r"dividend (?:increase|cut|hike|suspension)",
+    # 운영 사건 (bare "strike"는 strike price 오탐)
+    r"(?:recalls?|recalled|recalling)",
+    r"(?:workers?|employees?|union|pilots?|drivers?) (?:on )?strike",
+    r"(?:goes?|went|going) on strike",
+    r"strike at",
+    r"striking (?:workers?|employees?)",
+    r"(?:layoffs?|job cuts|cutting jobs)",
+    r"cuts? [\d,]+ jobs",
+    r"(?:trading halt|halts? trading|(?:shares|stock|trading) halted)",
+    r"(?:bankruptcy|chapter 11)",
+    r"(?:resigns?|resigned|resignation|steps? down|stepping down|"
+    r"ousted)",
 )
 _NEWS_WATCH_KW_RE = re_lib.compile(
-    r"\b(?:" + "|".join(re_lib.escape(k) for k in _NEWS_WATCH_KEYWORDS) + r")\b",
+    r"\b(?:" + "|".join(_NEWS_WATCH_PATTERNS) + r")\b",
+    re_lib.IGNORECASE)
+# 최우선 키워드: 종목 2시간 쿨다운 중이라도 보낸다 (실적·가이던스
+# 변경·거래정지·파산은 쿨다운에 묻히면 안 되는 사건). 해시 중복
+# 방지는 그대로 적용된다.
+_NEWS_WATCH_PRIORITY_RE = re_lib.compile(
+    r"\b(?:"
+    r"(?:beats?|misses|tops?|topped|exceeds?|falls? short of)"
+    r" (?:\w+ )?(?:estimates|expectations)"
+    r"|earnings (?:beat|miss|surprise)"
+    r"|(?:raises?|raised|lowers?|lowered|cuts?|cut|slashes?|slashed|"
+    r"withdraws?|withdrew)"
+    r" (?:its |the |full-year |fy\d* )?(?:outlook|guidance|forecast)"
+    r"|(?:outlook|guidance) (?:raise|raised|cut|lowered|withdrawn)"
+    r"|profit warning"
+    r"|trading halt|halts? trading|(?:shares|stock|trading) halted"
+    r"|bankruptcy|chapter 11"
+    r")\b",
     re_lib.IGNORECASE)
 # 의견·추천성 기사 제외 (키워드가 있어도 재료가 아님)
 _NEWS_WATCH_EXCLUDE_RE = re_lib.compile(
@@ -3241,8 +3364,14 @@ _NEWS_WATCH_EXCLUDE_RE = re_lib.compile(
 _NEWS_WATCH_CACHE = {}        # sym -> (만료시각, [헤드라인...])
 _NEWS_WATCH_CACHE_LOCK = threading.Lock()
 _NEWS_WATCH_KEY_LOCKS = {}    # single-flight
-_NEWS_WATCH_HASH_MEM = set()  # 발송/선점 확인된 헤드라인 해시 키 (메모리 가드)
-_NEWS_WATCH_CD_MEM = {}       # sym -> 마지막 발송 시각
+_NEWS_WATCH_HASH_MEM = {}  # 해시 키 -> 기록 시각 (메모리 가드, 삽입순 유지)
+# 쿨다운 기준은 KV 키(leader-news-cd:...)다. 메모리는 같은 인스턴스가
+# 방금 보낸 경우의 빠른 선체크일 뿐이며, 만료 시각을 KV 선점 시각에
+# 맞춰 저장한다 — 메모리만 KV보다 오래 남아 일반 뉴스를 조용히
+# 건너뛰는 일이 없게. 재시작/타 인스턴스 발송 시 메모리는 비어 있거나
+# 이르므로 KV 선점 판정이 그대로 기준이 된다.
+_NEWS_WATCH_CD_MEM = {}       # sym -> 쿨다운 만료 시각 (KV 만료와 정렬)
+_NEWS_WATCH_TITLE_MATCH_MAX = 512  # 키워드 매칭용 제목 길이 상한(자)
 
 
 def _news_watch_hash_key(sym, title):
@@ -3252,11 +3381,50 @@ def _news_watch_hash_key(sym, title):
     return f"leader-hl:{sym}:{hashlib.sha1(norm.encode()).hexdigest()[:16]}"
 
 
+def _news_watch_match_title(title):
+    """키워드 매칭용 제목. 실측(2026-12-23) 일반 헤드라인(~100자)
+    3개 정규식 합쳐 20~70us로 사이클 전체에서도 수십 ms 수준이라
+    매칭 비용 지적은 과장이다. 다만 비정상적으로 긴 RSS 제목이
+    와도 비용이 제목 길이에 비례해 늘지 않게 앞부분만 본다 —
+    헤드라인 키워드는 사실상 항상 앞 512자 안에 있다."""
+    return (title or "")[:_NEWS_WATCH_TITLE_MATCH_MAX]
+
+
 def _news_watch_material(title):
     """재료성 필터: 제외 패턴이 아니고 재료 키워드가 있어야 한다."""
+    title = _news_watch_match_title(title)
     if not title or _NEWS_WATCH_EXCLUDE_RE.search(title):
         return False
     return bool(_NEWS_WATCH_KW_RE.search(title))
+
+
+def _news_watch_priority(title):
+    """최우선 사건(실적·가이던스 변경·거래정지·파산) 여부.
+    종목 쿨다운을 우회한다. 재료성 필터를 통과한 제목에만 쓴다."""
+    title = _news_watch_match_title(title)
+    return bool(title and _NEWS_WATCH_PRIORITY_RE.search(title))
+
+
+def _news_watch_cd_mem_active(sym, now_ts):
+    """메모리 쿨다운 선체크. 만료된 항목은 지워 오래된 만료 시각이
+    남지 않게 한다. True여도 해시는 선점하지 않은 상태라 영구
+    억제가 아니고, 만료가 KV와 정렬돼 있어 KV가 풀리는 시점에
+    메모리도 같이 풀린다."""
+    exp = _NEWS_WATCH_CD_MEM.get(sym, 0)
+    if exp and now_ts >= exp:
+        _NEWS_WATCH_CD_MEM.pop(sym, None)
+        return False
+    return bool(exp)
+
+
+def _news_watch_hash_mem_add(hash_key):
+    """메모리 해시 가드 기록. 상한 초과 시 통째로 비우지 않고
+    오래된 순으로 절반만 버린다 — 전체 clear 직후 같은 헤드라인이
+    다시 후보가 돼 KV 장애 중 중복 발송되는 것을 막는다."""
+    _NEWS_WATCH_HASH_MEM[hash_key] = time.time()
+    if len(_NEWS_WATCH_HASH_MEM) > 512:
+        for _old in list(_NEWS_WATCH_HASH_MEM)[:256]:
+            _NEWS_WATCH_HASH_MEM.pop(_old, None)
 
 
 def _leader_headlines_fresh_fetch(sym, name):
@@ -3391,11 +3559,9 @@ def _check_leader_news_watch(spx_p, now_et):
                 headlines[sym] = _wait(futs[sym])
 
         now_ts = time.time()
-        candidates = []  # (나이초, sym, name, hl)
+        candidates = []  # (최우선여부, 나이초, sym, name, hl)
         for sym, name in LEADER_SYMBOLS:
-            # 종목 쿨다운 (메모리 우선 — KV 쓰기 절약)
-            if now_ts - _NEWS_WATCH_CD_MEM.get(sym, 0) < _NEWS_WATCH_COOLDOWN_SEC:
-                continue
+            _in_cd = _news_watch_cd_mem_active(sym, now_ts)
             for hl in headlines.get(sym) or []:
                 age = now_ts - hl["pub_ts"]
                 if age > _NEWS_WATCH_MAX_AGE_SEC:
@@ -3404,44 +3570,105 @@ def _check_leader_news_watch(spx_p, now_et):
                     continue
                 if _news_watch_hash_key(sym, hl["title"]) in _NEWS_WATCH_HASH_MEM:
                     continue
-                candidates.append((age, sym, name, hl))
-                break  # 종목당 최신 재료 헤드라인 1건만
-        candidates.sort(key=lambda c: c[0])
+                _prio = _news_watch_priority(hl["title"])
+                if _in_cd and not _prio:
+                    # 쿨다운 중 일반 뉴스는 이번 사이클만 건너뛴다.
+                    # 해시를 선점하지 않으므로 영구 억제가 아니고,
+                    # 메모리 만료가 KV 만료와 정렬돼 있어 쿨다운이
+                    # 풀리면 30분 창 안에 있는 한 다시 평가된다.
+                    # 더 오래된 최우선 헤드라인이 뒤에 있을 수 있어
+                    # 계속 스캔한다.
+                    continue
+                candidates.append((_prio, age, sym, name, hl))
+                break  # 종목당 최신 (최우선) 재료 헤드라인 1건만
+        # 최우선 먼저, 그다음 신선한 순
+        candidates.sort(key=lambda c: (not c[0], c[1]))
 
-        for _age, sym, name, hl in candidates:
+        # 속보 표시에 등락률을 붙인다. 보통은 바로 앞 가격 알람 단계가
+        # 같은 캐시(yahoo_leader:rth:*)를 채워 둬 히트한다. 미스인
+        # 후보 종목만 병렬로 보충 조회하되 대기는 1.5초로 묶는다 —
+        # 못 채우면 기존처럼 등락률 없이 보낸다 (표시 생략 일관성).
+        # single-flight라 가격 단계 조회가 진행 중이면 그 결과를 공유한다.
+        pct_by_sym = {}
+        _pct_futs = {}
+        for _prio, _age, sym, _name, _hl in candidates:
+            if sym in pct_by_sym or sym in _pct_futs:
+                continue
+            _q = _cache_peek(f"yahoo_leader:rth:{sym}", max_age=600)
+            if isinstance(_q, dict) and isinstance(_q.get("pct"), (int, float)):
+                pct_by_sym[sym] = _q["pct"]
+            else:
+                _pct_futs[sym] = _ext_submit(
+                    cached, f"yahoo_leader:rth:{sym}", 120,
+                    lambda s_=sym: _yahoo_leader(s_))
+        if _pct_futs:
+            _pct_deadline = time.time() + 1.5
+            for sym, _f in _pct_futs.items():
+                _remain = _pct_deadline - time.time()
+                _q = None
+                if _f and _remain > 0:
+                    try:
+                        _q = _f.result(timeout=_remain)
+                    except Exception:
+                        _q = None
+                if isinstance(_q, dict) and isinstance(_q.get("pct"), (int, float)):
+                    pct_by_sym[sym] = _q["pct"]
+
+        for _prio, _age, sym, name, hl in candidates:
             if len(sent) >= _NEWS_WATCH_MAX_PER_CYCLE:
                 break
             hash_key = _news_watch_hash_key(sym, hl["title"])
             hash_val = secrets_lib.token_hex(8)
             claimed = kv_claim(hash_key, 36 * 3600, hash_val) if KV_AVAILABLE else None
             if claimed is False:
-                _NEWS_WATCH_HASH_MEM.add(hash_key)
+                _news_watch_hash_mem_add(hash_key)
                 continue
             cd_key = f"leader-news-cd:{now_et.strftime('%Y-%m-%d')}:{sym}"
             cd_val = secrets_lib.token_hex(8)
+            cd_claim_ts = time.time()
             cd = kv_claim(cd_key, _NEWS_WATCH_COOLDOWN_SEC, cd_val) if KV_AVAILABLE else None
-            if cd is False:
-                # 쿨다운 중 — 해시는 선점된 채로 둬 같은 뉴스를 다시
-                # 평가하지 않는다 (30분 창이 쿨다운보다 짧아 어차피 만료).
-                _NEWS_WATCH_HASH_MEM.add(hash_key)
-                _NEWS_WATCH_CD_MEM[sym] = now_ts
+            if cd is False and not _prio:
+                # 쿨다운 중 — 해시 선점을 풀어 둔다. 쿨다운이 끝나기
+                # 전에 30분 창이 만료되면 자연히 사라지고, 쿨다운이
+                # 먼저 끝나면 다음 사이클에 다시 평가돼 발송될 수
+                # 있다 (발송 안 된 뉴스를 영구 억제하지 않는다).
+                if claimed:
+                    kv_release(hash_key, hash_val)
                 continue
-            _q = _cache_peek(f"yahoo_leader:rth:{sym}", max_age=600)
-            pct = _q.get("pct") if isinstance(_q, dict) else None
+            # 최우선 뉴스는 쿨다운 선점 실패(cd is False)여도 발송한다.
+            # cd 선점에 성공했으면 그 쿨다운이 이후 일반 뉴스를 막는다.
+            pct = pct_by_sym.get(sym)
+            if pct is None:
+                _q = _cache_peek(f"yahoo_leader:rth:{sym}", max_age=600)
+                if isinstance(_q, dict) and isinstance(_q.get("pct"), (int, float)):
+                    pct = _q["pct"]
             res = send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et)
-            if res.get("status") == "error":
+            if res.get("status") in ("error", "skipped"):
                 # 발송 실패 시 선점 해제해 다음 사이클 재시도
                 if claimed:
                     kv_release(hash_key, hash_val)
                 if cd:
                     kv_release(cd_key, cd_val)
                 continue
-            _NEWS_WATCH_HASH_MEM.add(hash_key)
-            _NEWS_WATCH_CD_MEM[sym] = time.time()
-            if len(_NEWS_WATCH_HASH_MEM) > 512:
-                _NEWS_WATCH_HASH_MEM.clear()
-                _NEWS_WATCH_HASH_MEM.add(hash_key)
-            sent.append({"symbol": sym, "headline": hl["title"]})
+            _news_watch_hash_mem_add(hash_key)
+            if cd:
+                # 메모리 만료를 KV 선점 시각+쿨다운에 맞춘다. 발송 완료
+                # 시각 기준으로 잡으면 메모리만 KV보다 늦게 풀려 그
+                # 사이 일반 뉴스가 해시 해제 경로도 없이 건너뛰어진다.
+                _NEWS_WATCH_CD_MEM[sym] = cd_claim_ts + _NEWS_WATCH_COOLDOWN_SEC
+            elif cd is False and _prio:
+                # 최우선 발송은 쿨다운을 이 발송부터 다시 시작한다.
+                # KV 키를 덮어써 타 인스턴스도 같은 만료를 보게 한다 —
+                # 안 그러면 이 인스턴스 메모리만 2시간 막고 KV/타
+                # 인스턴스는 옛 만료로 풀려 역할이 갈린다.
+                if KV_AVAILABLE:
+                    kv_set(cd_key, cd_val, ex_seconds=_NEWS_WATCH_COOLDOWN_SEC)
+                _NEWS_WATCH_CD_MEM[sym] = time.time() + _NEWS_WATCH_COOLDOWN_SEC
+            else:
+                # KV 오류/미설정(cd is None): 메모리가 유일한 쿨다운
+                _NEWS_WATCH_CD_MEM[sym] = time.time() + _NEWS_WATCH_COOLDOWN_SEC
+            sent.append({"symbol": sym, "headline": hl["title"],
+                         "priority": bool(_prio)})
     except Exception:
         logger.exception("news watch check failed")
     return sent or None
@@ -5302,11 +5529,14 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
         # 완료된 버킷만 쓴다 — 미래 구간 누수 방지 (감사 N13).
         v = cvd_map.get(((minute - 5) // 10) * 10)
         if (v is None and _cvd_first is not None and 570 <= _cvd_first < 600
-                and 570 <= minute <= _cvd_first + 10):
+                and 570 <= minute <= 580):
             # 장 시작 경계: 첫 봉(09:30)은 09:20 버킷을 조회해 항상 None이
             # 되고 오전 첫 세그먼트 start_cvd가 영구히 비었다. 첫 버킷
             # (09:30~09:40 누적)을 읽으면 미래 데이터가 섞이므로, 개장
             # 시점 누적값인 0을 쓴다 (CVD는 세션 시작부터 누적).
+            # 보정은 개장 직후 10분까지만 — 첫 CVD 봉이 늦게 시작하는
+            # 날(예: 09:55) 10:00 구간까지 0.0으로 채우면 데이터 없음이
+            # "수급 0"으로 둔갑해 반전 판정을 오염시킨다.
             return 0.0
         return v
 
@@ -6152,6 +6382,12 @@ async def api_login(request: Request):
         return JSONResponse({"ok": False, "error": "잘못된 요청"}, status_code=400)
     if not isinstance(body, dict):
         return JSONResponse({"ok": False, "error": "잘못된 요청"}, status_code=400)
+    # KV 블로킹 호출이 이벤트 루프를 막지 않게 스레드풀에서 실행
+    # (로그인 중 동시 폴링이 KV 왕복 시간만큼 멈추던 문제).
+    return await run_in_threadpool(_api_login_sync, body)
+
+
+def _api_login_sync(body):
     user = str(body.get("user", "")).strip()
     password = body.get("password", "")
     device_id = str(body.get("device_id", "")).strip()
@@ -6219,12 +6455,33 @@ async def api_login(request: Request):
         return JSONResponse({"ok": False, "error": "TAKEOVER_REQUIRED",
                              "message": "다른 기기에서 이미 사용 중입니다. 이 기기로 전환하시겠습니까?"}, status_code=403)
     token = _new_token  # Lua 안에서 바인딩과 원자적으로 저장 완료
-    kv_set(f"auth:last:{user}", datetime.now(ET).strftime("%Y-%m-%d %H:%M"))
+    _record_auth_last_bg(user)
     return {"ok": True, "token": token, "user": user}
 
 
+def _record_auth_last_bg(user):
+    """마지막 로그인 시각 기록. 읽는 곳이 없는 정보성 기록이라 응답
+    경로에서 동기 KV 왕복(최대 4초 타임아웃)을 기다리지 않는다.
+    백그라운드 제출이 실패하거나 서버리스 동결로 유실돼도 로그인
+    자체에는 영향이 없다."""
+    def _write():
+        try:
+            kv_set(f"auth:last:{user}",
+                   datetime.now(ET).strftime("%Y-%m-%d %H:%M"))
+        except Exception:
+            logger.debug("auth:last write failed: %s", user, exc_info=True)
+    try:
+        _ext_submit(_write)
+    except Exception:
+        logger.debug("auth:last submit failed: %s", user, exc_info=True)
+
+
 def _require_auth(request: Request):
-    """Bearer 토큰 검증 → 사용자명 반환 (실패 시 None). KV 오류 시 fail-closed."""
+    """Bearer 토큰 검증 → 사용자명 반환 (실패 시 None). KV 오류 시 fail-closed.
+    동기 KV 호출(최대 3회)이므로 async 라우트에서 직접 부르면 이벤트
+    루프를 막는다. 현재 호출처는 동기 라우트 get_market_data뿐이라
+    FastAPI 스레드풀에서 실행돼 문제없다 — async 라우트에서 쓸 때는
+    run_in_threadpool로 감쌀 것."""
     if AUTH_DISABLED:
         return "guest"
     try:
@@ -6276,6 +6533,11 @@ async def api_admin_unbind(request: Request):
     user = str(body.get("user", "")).strip()
     if not re_lib.fullmatch(r"[A-Za-z0-9_.-]{1,64}", user or ""):
         return JSONResponse({"ok": False, "error": "user 필요"}, status_code=400)
+    # 동기 KV 호출이 이벤트 루프를 막지 않게 스레드풀에서 실행
+    return await run_in_threadpool(_api_admin_unbind_sync, user)
+
+
+def _api_admin_unbind_sync(user):
     # rev 원자 INCR — 읽기→증가 경합으로 무효화된 옛 rev가 되살아나지 않게
     _new_rev = kv_cmd("INCR", f"auth:rev:{user}")
     if _new_rev is KV_ERROR:
@@ -6291,6 +6553,11 @@ async def api_logout(request: Request):
     바인딩을 풀 수 없음)."""
     auth = request.headers.get("Authorization", "")
     token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    # 동기 KV 호출(최대 5회)이 이벤트 루프를 막지 않게 스레드풀에서 실행
+    return await run_in_threadpool(_api_logout_sync, token)
+
+
+def _api_logout_sync(token):
     if token:
         raw = kv_get(_tok_key(token))
         info = None
@@ -6755,6 +7022,11 @@ async def api_admin_oauth_state(request: Request):
     인가 URL에 &state=<발급값>을 붙이면 콜백에서 대조한다 (감사 S2)."""
     if not _admin_ok(request):
         return JSONResponse({"ok": False}, status_code=401)
+    # 동기 KV 호출이 이벤트 루프를 막지 않게 스레드풀에서 실행
+    return await run_in_threadpool(_api_admin_oauth_state_sync)
+
+
+def _api_admin_oauth_state_sync():
     state = secrets_lib.token_urlsafe(24)
     if not kv_set("schwab:oauth_state", state, ex_seconds=600):
         return JSONResponse({"ok": False, "error": "KV 저장 실패"}, status_code=503)
