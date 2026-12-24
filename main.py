@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v24"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v24 2026-12-23 (속보 쿨다운 KV 기준 정렬·최우선 발송 시 KV 쿨다운 갱신, 헤드라인 나이 문구 파라미터화, auth:last 백그라운드 기록, 속보 등락률 캐시 미스 보충, 키워드 매칭 길이 상한, logout/admin async KV threadpool; v23 속보 키워드 동사형·문맥 좁히기·최우선 우회·login threadpool·캘린더 캐시·CVD 보정 축소 포함)
+DASHBOARD_VERSION = "dashboard-v25"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v25 2026-12-23 (ABS PIN 자석 강도 강함/보통/약함 라벨 — 2위 대비 비율+전체 비중 상대 지표; v24 속보 쿨다운 KV 정렬·문구 파라미터화·auth:last 백그라운드·logout/admin threadpool, v23 속보 키워드 동사형·최우선 우회·login threadpool·캘린더 캐시 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -5005,6 +5005,39 @@ def compute_spread_optimizer(contracts, spot, call_wall, put_wall, em_pt, width=
     }
 
 
+def _abs_pin_strength(by_strike):
+    """ABS PIN 자석 강도 (2026-12-23 James 결정: 강함/보통/약함 라벨).
+
+    절대 금액(M$)은 그날 전체 감마 규모에 따라 달라져 단독 판정 금지
+    (James 원칙) — 상대 지표 두 개를 조합한다.
+    - ratio: 1위 행사가 abs GEX / 2위 행사가 abs GEX. 한 행사가에
+      얼마나 몰렸는지. 1.8배 이상이면 2위가 절반 수준이라 핀이 뚜렷하다.
+    - share: 1위 / 표시 행사가 전체 abs GEX 합. 25% 이상이면 네 행사가
+      중 하나가 전체의 1/4을 차지하는 집중 상태다.
+    강함: ratio>=1.8 또는 share>=25% (둘 중 하나만으로 집중 인정)
+    약함: ratio<1.3 이고 share<12% (2위와 비슷하고 비중도 낮아 분산)
+    그 외 보통. 수량 0/데이터 없으면 (None, None, None) — N/A 원칙.
+    abs GEX(|콜|+|풋|) 기준인 이유: abs_pin 행사가 선정 자체가 이 값
+    기준이라, 강도도 같은 값으로 재야 카드 숫자와 모순이 없다."""
+    vals = sorted((s.get("abs_gex_m", 0) or 0 for s in (by_strike or [])),
+                  reverse=True)
+    vals = [v for v in vals if v > 0]
+    if not vals:
+        return None, None, None
+    top = vals[0]
+    total = sum(vals)
+    share = top / total if total > 0 else None
+    ratio = top / vals[1] if len(vals) > 1 else None
+    if (ratio is not None and ratio >= 1.8) or (share is not None and share >= 0.25):
+        strength = "강함"
+    elif (ratio is None or ratio < 1.3) and (share is not None and share < 0.12):
+        strength = "약함"
+    else:
+        strength = "보통"
+    return strength, (round(ratio, 2) if ratio is not None else None), \
+        (round(share, 3) if share is not None else None)
+
+
 def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, width=10.0):
     S = spot / scale
     y, m, d = (int(x) for x in exp_date.split("-"))
@@ -5102,12 +5135,15 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
 
     abs_pin_strike = None
     abs_pin_val = 0.0
+    abs_pin_strength = abs_pin_ratio = abs_pin_share = None
     if by_strike:
         top_pin = max(by_strike, key=lambda s: s.get("abs_gex_m", 0))
         # OI가 없어 전부 0이면 핀 행사가를 만들지 않는다 (밤 시간 N/A 표시)
         if top_pin["abs_gex_m"] > 0:
             abs_pin_strike = top_pin["strike"]
             abs_pin_val = top_pin["abs_gex_m"]
+            abs_pin_strength, abs_pin_ratio, abs_pin_share = \
+                _abs_pin_strength(by_strike)
 
     # Max Pain: 옵션 매도자(작성자) 전체 손실이 최소화되는 행사가.
     # 0DTE 만일에는 핀 효과로 종가가 Max Pain 근처로 끌려가는 경향.
@@ -5194,6 +5230,9 @@ def analyze_gex(contracts, spot, scale, exp_date, now_et, source, diag=None, wid
         "strike_count": len(per), "by_strike": by_strike,
         "abs_pin_strike": abs_pin_strike,
         "abs_pin_val": abs_pin_val,
+        "abs_pin_strength": abs_pin_strength,
+        "abs_pin_ratio": abs_pin_ratio,
+        "abs_pin_share": abs_pin_share,
         "max_pain": round(_max_pain, 1) if _max_pain else None,
         "gamma_source_note": (f"감마 {gamma_schwab}개 Schwab 제공값, {gamma_calc}개 BS 실시간 계산값"
             f" | 콜 Schwab {gex_side_diag['C']['schwab']}/BS {gex_side_diag['C']['bs']}/없음 {gex_side_diag['C']['none']}"
