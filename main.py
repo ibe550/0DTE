@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v25"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v25 2026-12-23 (ABS PIN 자석 강도 강함/보통/약함 라벨 — 2위 대비 비율+전체 비중 상대 지표; v24 속보 쿨다운 KV 정렬·문구 파라미터화·auth:last 백그라운드·logout/admin threadpool, v23 속보 키워드 동사형·최우선 우회·login threadpool·캘린더 캐시 포함)
+DASHBOARD_VERSION = "dashboard-v26"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v26 2026-12-24 (대형주 속보 오탐 수정 — 헤드라인에 회사명/티커 실제 등장 필수, fraud/sues/layoffs 등 넓은 키워드는 회사명 인접 문맥으로 제한, 개인 소송 제외; v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -3254,7 +3254,9 @@ def _check_leader_news(spx_p, now_et):
 # 한 번 > 자주 오는 알람)에 맞춰 스팸 방지를 겹으로 건다:
 #   ① 헤드라인 나이 30분 이내만 후보 (발행 시각 확인 불가면 제외)
 #   ② 재료성 키워드 필터 통과한 것만 (아래 목록, 보수적으로 유지 —
-#      놓치는 것보다 스팸이 더 나쁘다)
+#      놓치는 것보다 스팸이 더 나쁘다). 헤드라인에 회사명/티커가
+#      실제로 등장해야 하고, 넓은 키워드는 회사명 인접 문맥 전용
+#      (2026-12-24 무관 기사 오탐 3건 후 추가)
 #   ③ 같은 헤드라인 해시 KV 원자 선점 (가격 알람과 해시 공유)
 #   ④ 종목당 2시간 쿨다운, 사이클당 최대 2건
 #      (단, 실적·가이던스 변경·거래정지·파산은 쿨다운 우회)
@@ -3298,18 +3300,14 @@ _NEWS_WATCH_PATTERNS = (
     r"fda (?:approval|approves?|approved|clearance|clears?)",
     r"(?:approved|approval) by (?:the )?fda",
     r"regulatory (?:approval|clearance)",
-    r"lawsuits?",
-    r"(?:sues?|sued|suing)",
-    r"(?:investigat(?:es?|ed|ing|ion)|probes?|probed|probing|"
-    r"subpoenas?|subpoenaed)",
-    r"antitrust",
-    r"charged with",
-    r"fraud",
+    # lawsuits/sues/investigation/probe/antitrust/fraud/sanctions/
+    # bans on/layoffs는 단독 패턴에서 뺐다 — 아래 _NEWS_WATCH_BROAD
+    # 계열에서 회사명 인접 문맥으로만 인정한다 (2026-12-24 오탐:
+    # 애플과 무관한 "corporate fraud scheme", MSFT와 무관한 일반
+    # "job cuts" 통계, 부모 개인 소송이 속보로 발송됨).
     r"export (?:controls?|restrictions?|ban)",
-    r"sanctions?",
     r"(?:imposes?|imposed|announces?|announced|new|higher|raises?|"
     r"raised|hikes?) (?:\w+ )?tariffs?",
-    r"bans? on",
     # 등급·목표주가 (bare "price target"은 일상 기사 오탐)
     r"(?:upgrades?|upgraded|downgrades?|downgraded)",
     r"(?:raises?|raised|cuts?|cut|lowers?|lowered|hikes?|boosts?|"
@@ -3328,8 +3326,7 @@ _NEWS_WATCH_PATTERNS = (
     r"(?:goes?|went|going) on strike",
     r"strike at",
     r"striking (?:workers?|employees?)",
-    r"(?:layoffs?|job cuts|cutting jobs)",
-    r"cuts? [\d,]+ jobs",
+    # layoffs/job cuts/cuts N jobs도 회사명 인접 문맥 전용 (위 주석)
     r"(?:trading halt|halts? trading|(?:shares|stock|trading) halted)",
     r"(?:bankruptcy|chapter 11)",
     r"(?:resigns?|resigned|resignation|steps? down|stepping down|"
@@ -3361,6 +3358,80 @@ _NEWS_WATCH_EXCLUDE_RE = re_lib.compile(
     r"stock to buy|analysts? (?:say|expect)|here'?s why|what to know",
     re_lib.IGNORECASE)
 
+# 회사명 별칭: 속보 후보는 헤드라인에 회사명/티커가 실제로 등장해야
+# 한다. Google News 검색은 느슨하게 매칭돼 무관한 기사가 피드에
+# 섞인다 (2026-12-24 AAPL 피드의 Miami-Dade fraud 기사, MSFT
+# 피드의 일반 job cuts 통계가 그대로 발송된 오탐). 별칭은
+# 대소문자 구분 매칭 — "meta"/"apple" 같은 일반 명사 소문자
+# 표기를 회사로 오인하지 않게. 티커는 대문자 표기만 인정한다.
+_NEWS_WATCH_ALIASES = {
+    "NVDA": ("NVIDIA", "Nvidia", "NVDA"),
+    "AVGO": ("Broadcom", "AVGO"),
+    "MSFT": ("Microsoft", "MSFT"),
+    "META": ("Meta Platforms", "Meta", "META"),
+    "GOOGL": ("Alphabet", "Google", "GOOGL", "GOOG"),
+    "AMZN": ("Amazon", "AMZN"),
+    "AAPL": ("Apple", "AAPL"),
+    "TSLA": ("Tesla", "TSLA"),
+    "TSM": ("TSMC", "Taiwan Semiconductor", "TSM"),
+    "AMD": ("AMD", "Advanced Micro Devices"),
+}
+_NEWS_WATCH_ALIAS_RE = {
+    sym: re_lib.compile(
+        r"\b(?:" + "|".join(re_lib.escape(a) for a in aliases) + r")\b")
+    for sym, aliases in _NEWS_WATCH_ALIASES.items()}
+
+# 넓은 키워드: 회사명이 키워드 근처(사이 단어 3개 이내)에 붙은
+# 문맥에서만 인정한다. "Microsoft layoffs"/"layoffs at Microsoft"는
+# 통과, 회사명과 떨어진 일반 통계·타사 사건은 제외.
+_NEWS_WATCH_BROAD_RE = re_lib.compile(
+    r"\b(?:investigat(?:es?|ed|ing|ion)|probes?|probed|probing|"
+    r"subpoenas?|subpoenaed|antitrust|sanctions?|bans? on|"
+    r"layoffs?|job cuts|cutting jobs|cuts? [\d,]+ jobs|"
+    r"charged with)\b",
+    re_lib.IGNORECASE)
+# fraud는 인접만으로는 부족하다 ("Apple supplier fraud scheme"
+# 오탐) — 기소/조사 문맥이 같이 있을 때만 인정한다. "Apple fraud"
+# 단독 표기는 제외.
+_NEWS_WATCH_FRAUD_RE = re_lib.compile(r"\bfraud\b", re_lib.IGNORECASE)
+_NEWS_WATCH_FRAUD_CTX_RE = re_lib.compile(
+    r"\b(?:charged|charges?|indicted|indictment|accused|alleges?|"
+    r"alleged|probe|investigat\w*|sues?|sued|lawsuits?)\b",
+    re_lib.IGNORECASE)
+# 소송(sues/lawsuit)은 개인의 사소한 소송이 너무 많다 (2026-12-24
+# "Washington parent sues Google" 오탐). 규제기관·정부·집단소송·
+# 주주 소송 문맥이거나, 회사가 원고인 경우에만 인정한다.
+_NEWS_WATCH_SUE_RE = re_lib.compile(
+    r"\b(?:sues?|sued|suing|lawsuits?)\b", re_lib.IGNORECASE)
+_NEWS_WATCH_SUE_ACTOR_RE = re_lib.compile(
+    r"\b(?:class[- ]action|antitrust|SEC|FTC|DOJ|Department of Justice|"
+    r"European Commission|EU|attorneys? general|shareholders?|"
+    r"investors?|regulators?|government|states?|federal)\b",
+    re_lib.IGNORECASE)
+_NEWS_WATCH_BROAD_MAX_GAP_WORDS = 3
+
+
+def _news_watch_alias_spans(sym, title):
+    rx = _NEWS_WATCH_ALIAS_RE.get(sym)
+    if not rx:
+        return []
+    return [(m.start(), m.end()) for m in rx.finditer(title)]
+
+
+def _news_watch_near_alias(title, alias_spans, kw_spans):
+    """키워드 구간이 회사명 구간과 단어 3개 이내로 붙어 있는가."""
+    for a_start, a_end in alias_spans:
+        for k_start, k_end in kw_spans:
+            if k_start >= a_end:
+                between = title[a_end:k_start]
+            elif a_start >= k_end:
+                between = title[k_end:a_start]
+            else:
+                return True  # 구간 겹침
+            if len(between.split()) <= _NEWS_WATCH_BROAD_MAX_GAP_WORDS:
+                return True
+    return False
+
 _NEWS_WATCH_CACHE = {}        # sym -> (만료시각, [헤드라인...])
 _NEWS_WATCH_CACHE_LOCK = threading.Lock()
 _NEWS_WATCH_KEY_LOCKS = {}    # single-flight
@@ -3390,12 +3461,42 @@ def _news_watch_match_title(title):
     return (title or "")[:_NEWS_WATCH_TITLE_MATCH_MAX]
 
 
-def _news_watch_material(title):
-    """재료성 필터: 제외 패턴이 아니고 재료 키워드가 있어야 한다."""
+def _news_watch_material(title, sym):
+    """재료성 필터. 세 단계:
+    ① 헤드라인에 회사명/티커가 실제로 등장해야 한다 (피드 오탐 차단).
+    ② 강한 키워드(실적·계약·등급변경·인수·리콜 등)는 회사명 등장 +
+       키워드 존재로 통과.
+    ③ 넓은 키워드(fraud/sues/layoffs/조사/제재 등)는 회사명 인접
+       문맥·주체 조건까지 만족해야 통과 (위 별칭 블록 주석 참조)."""
     title = _news_watch_match_title(title)
     if not title or _NEWS_WATCH_EXCLUDE_RE.search(title):
         return False
-    return bool(_NEWS_WATCH_KW_RE.search(title))
+    alias_spans = _news_watch_alias_spans(sym, title)
+    if not alias_spans:
+        return False
+    if _NEWS_WATCH_KW_RE.search(title):
+        return True
+    broad_spans = [(m.start(), m.end())
+                   for m in _NEWS_WATCH_BROAD_RE.finditer(title)]
+    if broad_spans and _news_watch_near_alias(title, alias_spans,
+                                               broad_spans):
+        return True
+    fraud_spans = [(m.start(), m.end())
+                   for m in _NEWS_WATCH_FRAUD_RE.finditer(title)]
+    if (fraud_spans
+            and _NEWS_WATCH_FRAUD_CTX_RE.search(title)
+            and _news_watch_near_alias(title, alias_spans, fraud_spans)):
+        return True
+    if _NEWS_WATCH_SUE_RE.search(title):
+        if _NEWS_WATCH_SUE_ACTOR_RE.search(title):
+            return True
+        # 회사가 원고인 소송 ("Apple sues Samsung")은 재료로 본다.
+        # 회사가 피고인 개인 소송 ("parent sues Google")은 제외.
+        for _a_start, a_end in alias_spans:
+            if re_lib.match(r"\s+(?:sues?|is suing)\b",
+                            title[a_end:], re_lib.IGNORECASE):
+                return True
+    return False
 
 
 def _news_watch_priority(title):
@@ -3566,7 +3667,7 @@ def _check_leader_news_watch(spx_p, now_et):
                 age = now_ts - hl["pub_ts"]
                 if age > _NEWS_WATCH_MAX_AGE_SEC:
                     continue
-                if not _news_watch_material(hl["title"]):
+                if not _news_watch_material(hl["title"], sym):
                     continue
                 if _news_watch_hash_key(sym, hl["title"]) in _NEWS_WATCH_HASH_MEM:
                     continue
