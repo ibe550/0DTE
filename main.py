@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v26"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v26 2026-12-24 (대형주 속보 오탐 수정 — 헤드라인에 회사명/티커 실제 등장 필수, fraud/sues/layoffs 등 넓은 키워드는 회사명 인접 문맥으로 제한, 개인 소송 제외; v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v29"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v29 2026-12-24 (장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -6249,6 +6249,338 @@ def _sanitize_tg_result(res):
     return res
 
 
+# ─────────────────────────────────────────────────────────────
+# 오늘 장세 흐름 알람 (2026-12-24 James 요청)
+# 매일 09:25 ET쯤 그날 흐름을 상승 쪽/하락 쪽/애매함으로 보여주는
+# 텔레그램 1회 발송. 봇 체제 점수(며칠 단위)와 같은 부호 체계
+# (양수=상승 우세)에 프리장 방향을 붙인 참고 알람이다.
+# "판정" 단어는 확정처럼 느껴져 쓰지 않는다 (James). 문구는 흐름·점수%·
+# 5일 평균·5일 상승폭·VIX1D만 간소하게.
+# 적중률은 매일 기록해 다음 거래일에 전 거래일 실제 종가 방향과 대조해
+# 누적한다 (애매함 제외). 기록이 쌓이기 전에는 백테스트 약 61%
+# (신호일 18일 중 11일, 표본 작음)임을 명시한다.
+# 09:25는 정규장 전이라 check_shock의 RTH 게이트 앞에서 실행하고,
+# _tg_send의 마감 후 차단 게이트(16:00/조기폐장 13:00)에는 걸리지 않는다.
+# ─────────────────────────────────────────────────────────────
+_REGIME_WINDOW = (565, 580)  # 09:25~09:40 ET (놓치면 09:40까지 늦게라도, 이후 스킵)
+_REGIME_SENT_MEM = {}        # date -> 발송 시각 (KV 선점의 메모리 가드)
+_REGIME_THRESHOLD = 2.0      # |점수| >= 2.0이면 상승/하락 쪽, 미만이면 애매함
+_REGIME_MAX_SCORE = 8.5      # 항목 캡 합계 (1.5+1.5+1+1+1.5+1+1) — 점수 % 변환 분모
+_REGIME_HISTORY_KEY = "regime-history"  # 적중률 기록 (JSON 리스트, 최근 120건)
+_REGIME_HISTORY_MEM = []     # KV 불가 시 메모리 폴백
+_REGIME_BACKTEST = "백테스트 61%"  # 기록 쌓이기 전 참고 수치 (11/18, 표본 작음)
+
+
+def _regime_clamp(x, cap):
+    return max(-cap, min(cap, x))
+
+
+def _regime_score(inp):
+    """장세 점수화 (순수 함수 — 합성 테스트 대상).
+    inp: closes(직전 세션들 SPX 종가 오름차순, 마지막=전종), prev_close,
+    prev_high, prev_low, implied(ES 내재 SPX), spy_pct(프리장 방향 %),
+    spy_label, vix1d, vix1d_pct.
+    항목별 점수는 상대 크기 비례·상한 캡 — 고정 이진 판정이 아니다.
+    데이터 없는 항목은 점수에서 빼고 missing에 명시한다 (가짜 판정 금지).
+    핵심 데이터(내재 SPX/전종) 결측이거나 결측 3개 이상이면 애매함 강제."""
+    items, missing = [], []
+    closes = [c for c in (inp.get("closes") or []) if c]
+    prev_close = inp.get("prev_close")
+    implied = inp.get("implied")
+    avg5 = rise5_pct = None  # 문구 표시용 (점수 계산과 별개로 그대로 노출)
+
+    # 1) 5일 평균 위치: 내재 SPX가 최근 5일 종가 평균 위/아래인지
+    if implied and len(closes) >= 3:
+        avg5 = sum(closes[-5:]) / len(closes[-5:])
+        d = (implied / avg5 - 1.0) * 100.0
+        items.append(("5일 평균 위치", _regime_clamp(d / 0.5, 1.0) * 1.5,
+                      f"내재 {implied:,.1f} vs {len(closes[-5:])}일 평균 {avg5:,.1f} ({d:+.2f}%)"))
+    else:
+        missing.append("5일 평균 위치")
+    # 2) 5일 상승폭: 내재 SPX vs 5세션 전 종가 (종가 5개면 가장 오래된 것 기준)
+    if implied and len(closes) >= 3:
+        base = closes[-6] if len(closes) >= 6 else closes[0]
+        r = (implied / base - 1.0) * 100.0
+        rise5_pct = r
+        items.append(("5일 상승폭", _regime_clamp(r / 2.0, 1.0) * 1.5,
+                      f"{r:+.2f}% (내재 기준)"))
+    else:
+        missing.append("5일 상승폭")
+    # 3) 전일 방향
+    if len(closes) >= 2:
+        r = (closes[-1] / closes[-2] - 1.0) * 100.0
+        items.append(("전일 방향", _regime_clamp(r / 1.0, 1.0) * 1.0,
+                      f"전일 {r:+.2f}%"))
+    else:
+        missing.append("전일 방향")
+    # 4) 전고/전저 돌파 (내재 SPX 기준)
+    ph, pl = inp.get("prev_high"), inp.get("prev_low")
+    if implied and ph and pl:
+        if implied > ph:
+            items.append(("전고/전저 돌파", 1.0, f"전고 {ph:,.1f} 상향 돌파"))
+        elif implied < pl:
+            items.append(("전고/전저 돌파", -1.0, f"전저 {pl:,.1f} 하향 이탈"))
+        else:
+            items.append(("전고/전저 돌파", 0.0,
+                          f"전고 {ph:,.1f}·전저 {pl:,.1f} 사이"))
+    else:
+        missing.append("전고/전저 돌파")
+    # 5) 야간 ES 움직임: 내재 SPX vs 전종
+    if implied and prev_close:
+        d = (implied / prev_close - 1.0) * 100.0
+        items.append(("야간 ES", _regime_clamp(d / 0.5, 1.0) * 1.5,
+                      f"내재 {implied:,.1f} vs 전종 {prev_close:,.1f} ({d:+.2f}%)"))
+    else:
+        missing.append("야간 ES")
+    # 6) 프리장 방향 (SPY 장전 등락 — ES와 겹치는 재료라 가중치 낮게)
+    spy_pct = inp.get("spy_pct")
+    if spy_pct is not None:
+        items.append((inp.get("spy_label") or "프리장 방향",
+                      _regime_clamp(spy_pct / 0.5, 1.0) * 1.0,
+                      f"SPY {spy_pct:+.2f}%"))
+    else:
+        missing.append("프리장 방향")
+    # 7) VIX1D 변화 (하락=위험선호라 부호 반대)
+    vix_pct = inp.get("vix1d_pct")
+    if vix_pct is not None:
+        items.append(("VIX1D", _regime_clamp(-vix_pct / 10.0, 1.0) * 1.0,
+                      f"{inp.get('vix1d'):.2f} ({vix_pct:+.1f}%)"
+                      if inp.get("vix1d") else f"{vix_pct:+.1f}%"))
+    else:
+        missing.append("VIX1D")
+
+    score = round(sum(s for _, s, _ in items), 2)
+    core_missing = not implied or not prev_close
+    if core_missing or len(missing) >= 3:
+        verdict = "애매함"
+    elif score >= _REGIME_THRESHOLD:
+        verdict = "상승 쪽"
+    elif score <= -_REGIME_THRESHOLD:
+        verdict = "하락 쪽"
+    else:
+        verdict = "애매함"
+    return {"verdict": verdict, "score": score,
+            "score_pct": round(score / _REGIME_MAX_SCORE * 100),
+            "items": items, "missing": missing,
+            "core_missing": core_missing,
+            "avg5": avg5, "rise5_pct": rise5_pct}
+
+
+def _regime_inputs(token, now_et):
+    """판정 재료 수집 — 대시보드가 이미 받는 Schwab 시세/캔들 재사용.
+    SPY 1h 5일치에서 직전 세션 종가/고/저, ES 10m에서 베이시스 기준봉."""
+    quotes = get_all_quotes(token) or {}
+    spx_q, spy_q = quotes.get("spx") or {}, quotes.get("spy") or {}
+    es_q, vix_q = quotes.get("es") or {}, quotes.get("vix1d") or {}
+    prev_close = num(spx_q.get("prev_close"))
+    # 장전 SPX 호가는 전종에 멈춰 있어 비율은 전종/SPY 전종으로 잡는다
+    ratio = None
+    if prev_close and num(spy_q.get("prev_close")):
+        ratio = prev_close / spy_q["prev_close"]
+        if not (9.0 <= ratio <= 11.0):
+            ratio = None
+
+    closes, prev_high, prev_low = [], None, None
+    spy_1h = get_candles(token, "spy", "1h")
+    if spy_1h and ratio:
+        by_date = {}
+        for c in spy_1h.get("candles") or []:
+            dt = datetime.fromtimestamp(c["t"], ET)
+            if dt.date() < now_et.date() and 570 <= dt.hour * 60 + dt.minute < _market_close_min(dt.date()):
+                by_date.setdefault(dt.date(), []).append(c)
+        for d in sorted(by_date):
+            closes.append(by_date[d][-1]["c"] * ratio)
+        if by_date:
+            last_day = by_date[sorted(by_date)[-1]]
+            prev_high = max(c["h"] for c in last_day) * ratio
+            prev_low = min(c["l"] for c in last_day) * ratio
+    if prev_close and closes:
+        closes[-1] = prev_close  # 마지막 종가는 Schwab 전종이 정확
+    elif prev_close:
+        closes = [prev_close]
+
+    # 내재 SPX: ES 현재가 + 베이시스(전종 - 전 거래일 마감-10분 ES 종가)
+    implied = None
+    es_now = num(es_q.get("price"))
+    if es_now and prev_close:
+        es_ref = None
+        es_c = get_es_candles(token, "10m")
+        if es_c:
+            ref_day = now_et.date() - timedelta(days=1)
+            while ref_day.weekday() >= 5 or _is_market_holiday(ref_day):
+                ref_day -= timedelta(days=1)
+            ref_min = _market_close_min(ref_day) - 10
+            for c in es_c.get("candles") or []:
+                dt = datetime.fromtimestamp(c["t"], ET)
+                if dt.date() == ref_day and dt.hour * 60 + dt.minute == ref_min:
+                    es_ref = c.get("c")
+        if es_ref:
+            implied = es_now + (prev_close - es_ref)
+        elif num(es_q.get("change_pct")) is not None:
+            implied = prev_close * (1.0 + es_q["change_pct"] / 100.0)
+    if implied is None and prev_close and num(spy_q.get("change_pct")) is not None:
+        implied = prev_close * (1.0 + spy_q["change_pct"] / 100.0)
+
+    mins = now_et.hour * 60 + now_et.minute
+    return {
+        "closes": closes, "prev_close": prev_close,
+        "prev_high": prev_high, "prev_low": prev_low,
+        "implied": implied,
+        "spy_pct": num(spy_q.get("change_pct")),
+        "spy_label": "프리장 방향" if mins < 570 else "개장 직후 방향",
+        "vix1d": num(vix_q.get("price")),
+        "vix1d_pct": num(vix_q.get("change_pct")),
+        # VIX(30일) — 기간구조 역전 참고 표시용 (점수에는 안 들어감).
+        # get_all_quotes가 이미 $VIX를 받아오므로 추가 조회 없음.
+        "vix": num((quotes.get("vix") or {}).get("price")),
+    }
+
+
+def _regime_history_load():
+    """적중률 기록 로드. KV 오류면 메모리 폴백 (KV를 덮어쓰지 않음)."""
+    if KV_AVAILABLE:
+        raw = kv_get(_REGIME_HISTORY_KEY)
+        if raw is KV_ERROR:
+            return list(_REGIME_HISTORY_MEM), False
+        if raw:
+            try:
+                hist = json.loads(raw)
+                if isinstance(hist, list):
+                    return hist, True
+            except Exception:
+                logger.exception("regime-history parse failed - reinitializing")
+        return [], True
+    return list(_REGIME_HISTORY_MEM), False
+
+
+def _regime_history_save(hist, kv_ok):
+    hist = hist[-120:]
+    _REGIME_HISTORY_MEM[:] = hist
+    if kv_ok and KV_AVAILABLE:
+        kv_set(_REGIME_HISTORY_KEY, json.dumps(hist))
+    return hist
+
+
+def _prev_trading_day(d):
+    d = d - timedelta(days=1)
+    while d.weekday() >= 5 or _is_market_holiday(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def _regime_grade_history(hist, today, prev_close):
+    """전 거래일 기록을 실제 종가 방향과 대조해 적중/실패 확정.
+    기록의 base_close(기록일 전종) vs 오늘 본 prev_close(전 거래일 종가).
+    애매함은 집계 제외(hit=None). 전 거래일이 아닌 오래된 미확정 기록은
+    여러 날 방향이 섞이므로 확정 없이 제외한다. 변경 여부 반환."""
+    changed = False
+    prev_day = _prev_trading_day(today).strftime("%Y-%m-%d")
+    for rec in hist:
+        if rec.get("graded"):
+            continue
+        if rec.get("date") == prev_day and prev_close and rec.get("base_close"):
+            actual_pct = (prev_close / rec["base_close"] - 1.0) * 100.0
+            rec["actual_pct"] = round(actual_pct, 2)
+            if rec.get("flow") == "상승 쪽":
+                rec["hit"] = actual_pct > 0
+            elif rec.get("flow") == "하락 쪽":
+                rec["hit"] = actual_pct < 0
+            else:
+                rec["hit"] = None  # 애매함 — 집계 제외
+            rec["graded"] = True
+            changed = True
+        elif rec.get("date", "") < prev_day:
+            rec["hit"] = None
+            rec["graded"] = True  # 오래돼 대조 불가 — 집계 제외
+            changed = True
+    return changed
+
+
+def _regime_accuracy_text(hist):
+    """참고 행 문구. 실제 기록이 10건 이상 쌓이면 실제 적중률,
+    그 전에는 백테스트 수치임을 명시한다."""
+    graded = [r for r in hist if r.get("graded") and r.get("hit") is not None]
+    hits, total = sum(1 for r in graded if r["hit"]), len(graded)
+    if total >= 10:
+        return f"실제 적중률 {hits}/{total} ({hits / total * 100:.0f}%) · 참고용"
+    if total > 0:
+        return f"{_REGIME_BACKTEST} · 실제 기록 {hits}/{total} 쌓이는 중 · 참고용"
+    return f"{_REGIME_BACKTEST} · 기록 쌓이는 중 · 참고용"
+
+
+def _regime_msg(result, inp, now_et, accuracy_text=None):
+    """간소 문구 (James 합의): 흐름·점수%·5일 평균·5일 상승폭·VIX1D만.
+    데이터 없는 행은 생략하고 부족 항목만 한 줄로 명시 (가짜값 금지)."""
+    rows = [("흐름", result["verdict"]),
+            ("점수", f"{result['score_pct']:+d}%")]
+    implied = inp.get("implied")
+    if result.get("avg5") and implied:
+        side = "현재가 평균 위" if implied > result["avg5"] else "현재가 평균 아래"
+        rows.append(("5일 평균", f"{result['avg5']:,.0f} ({side})"))
+    if result.get("rise5_pct") is not None:
+        rows.append(("5일 상승폭", f"{result['rise5_pct']:+.2f}%"))
+    vix1d, vix_pct = inp.get("vix1d"), inp.get("vix1d_pct")
+    if vix1d:
+        direction = (" · 상승 중" if vix_pct and vix_pct > 0 else
+                     " · 하락 중" if vix_pct and vix_pct < 0 else "")
+        rows.append(("VIX1D", f"{vix1d:.2f}{direction}"))
+    # VIX 기간구조 역전 경고 행만 유지 (점수 무변경 — 역전 다음 날 상승
+    # 경향 2026년 23/30, 공포 정점 온도계로만 읽는다).
+    vix = inp.get("vix")
+    if vix1d and vix and vix > 0 and vix1d / vix > 1.0:
+        rows.append(("VIX 기간구조",
+                     "⚠ 역전 중 — 공포 정점 가능 "
+                     "(역전 다음 날 상승 경향, 2026년 23/30)"))
+    if result["missing"]:
+        rows.append(("데이터 부족", ", ".join(result["missing"])))
+    rows.append(("참고", accuracy_text or _regime_accuracy_text([])))
+    return _tg_msg(
+        f"🧭 오늘 장세 흐름 · {now_et.strftime('%H:%M')} ET",
+        rows)
+
+
+def _check_regime_alert(now_et):
+    """09:25~09:40 창에 하루 1회 장세 흐름 발송. 창 밖/휴장일이면 None.
+    핵심 데이터가 일시적으로 없으면 09:38 전까지는 선점 없이 재시도하고,
+    그래도 없으면 애매함+부족 항목 명시로 보낸다.
+    발송 전에 전 거래일 기록을 실제 종가 방향과 대조해 적중률을 갱신하고,
+    발송 성공 시 오늘 흐름을 기록한다 (같은 날 중복 기록 방지)."""
+    if now_et.weekday() >= 5 or _is_market_holiday(now_et):
+        return None
+    mins = now_et.hour * 60 + now_et.minute
+    if not (_REGIME_WINDOW[0] <= mins <= _REGIME_WINDOW[1]):
+        return None
+    today = now_et.strftime("%Y-%m-%d")
+    claim_key = f"regime-alert:{today}"
+    if today in _REGIME_SENT_MEM:
+        return {"status": "skipped", "reason": "이미 발송됨 (메모리)"}
+    if KV_AVAILABLE and kv_exists(claim_key) is True:
+        _REGIME_SENT_MEM[today] = time.time()
+        return {"status": "skipped", "reason": "이미 발송됨 (KV)"}
+    token, _ = get_schwab_token()
+    if not token:
+        return {"status": "error", "reason": "Schwab 토큰 없음"}
+    inp = _regime_inputs(token, now_et)
+    result = _regime_score(inp)
+    if result["core_missing"] and mins < 578:  # 09:38 전이면 다음 분 재시도
+        return {"status": "error", "reason": "핵심 데이터 부족 — 재시도",
+                "missing": result["missing"]}
+    hist, kv_ok = _regime_history_load()
+    if _regime_grade_history(hist, now_et.date(), inp.get("prev_close")):
+        hist = _regime_history_save(hist, kv_ok)
+    msg = _regime_msg(result, inp, now_et, _regime_accuracy_text(hist))
+    res = _tg_claim_send(claim_key, 36 * 3600, msg, _REGIME_SENT_MEM, today)
+    if res.get("status") in ("sent", "partial"):
+        if not any(r.get("date") == today for r in hist):
+            hist.append({"date": today, "flow": result["verdict"],
+                         "score_pct": result["score_pct"],
+                         "base_close": inp.get("prev_close"),
+                         "graded": False, "hit": None})
+            _regime_history_save(hist, kv_ok)
+    return {**_sanitize_tg_result(res), "verdict": result["verdict"],
+            "score": result["score"], "score_pct": result["score_pct"]}
+
+
 @app.get("/api/check-shock")
 def check_shock(request: Request):
     """외부 크론용 경량 쇼크 체크 — 브라우저가 꺼져 있어도 텔레그램 알람 발송.
@@ -6257,8 +6589,17 @@ def check_shock(request: Request):
         return JSONResponse({"status": "unauthorized"}, status_code=401)
 
     now_et = datetime.now(ET)
+    # 장세 판정은 09:25(정규장 전) 발송이라 RTH 게이트 앞에서 실행한다.
+    # 창 밖이면 즉시 None이라 정규장 사이클 비용은 없다.
+    regime_tg = None
+    try:
+        regime_tg = _check_regime_alert(now_et)
+    except Exception:
+        logger.exception("check-shock regime failed")
+        regime_tg = {"status": "error", "reason": "regime_failed"}
     if not _is_rth(now_et):
         return {"status": "skipped", "reason": "RTH 아님/휴장일",
+                "regime": regime_tg,
                 "now_et": now_et.strftime("%m/%d %H:%M ET")}
 
     token, _ = get_schwab_token()
@@ -6374,6 +6715,7 @@ def check_shock(request: Request):
     return {"status": "checked",
             "alert": shock_alert.get("title") if shock_alert.get("active") else None,
             "telegram": tg, "leader": leader, "news_watch": news_watch,
+            "regime": regime_tg,
             "reversal": rev_tg,
             "early_warning": early_tg, "fifty": fifty_tg, "ma": ma_tg,
             "now_et": now_et.strftime("%m/%d %H:%M ET")}
