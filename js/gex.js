@@ -269,12 +269,13 @@ function drawGexBarChart() {
 
     // 4. 지지/저항 레벨 수직선 — 야간 ES 고/저 + 전일 고/저/종가
     if (currentLevels && strikes.length >= 1) {
+        // 가독성 (2026-12-23 James): 라벨 색을 한 단계 밝게 — 선/라벨 공통
         const levelDefs = [
-            { key: 'overnight_high', label: '야간고', color: '#f59e0b', dash: [6, 3] },
-            { key: 'overnight_low', label: '야간저', color: '#f59e0b', dash: [6, 3] },
-            { key: 'prev_high', label: '전고', color: '#38bdf8', dash: [2, 3] },
-            { key: 'prev_low', label: '전저', color: '#38bdf8', dash: [2, 3] },
-            { key: 'prev_close', label: '전종', color: '#94a3b8', dash: [] },
+            { key: 'overnight_high', label: '야간고', color: '#fbbf24', dash: [6, 3] },
+            { key: 'overnight_low', label: '야간저', color: '#fbbf24', dash: [6, 3] },
+            { key: 'prev_high', label: '전고', color: '#7dd3fc', dash: [2, 3] },
+            { key: 'prev_low', label: '전저', color: '#7dd3fc', dash: [2, 3] },
+            { key: 'prev_close', label: '전종', color: '#cbd5e1', dash: [] },
         ];
         const labelSpots = [];
         levelDefs.forEach(ld => {
@@ -293,22 +294,27 @@ function drawGexBarChart() {
             labelSpots.push({ x: lx, label: ld.label, color: ld.color });
         });
         // 라벨: x순 정렬, 이전 라벨 폭까지 고려해 겹치지 않는 첫 행에 배치 (행 수 동적 확장)
+        // 가독성 (2026-12-23 James): 10px monospace 한글은 작고 흐려서 12px sans + pill 테두리로 키움.
+        // 현재가 배지(bold 12px + 테두리 pill) 수준으로 맞춤.
         labelSpots.sort((a, b) => a.x - b.x);
-        ctx.font = 'bold 10px monospace';
+        ctx.font = 'bold 12px -apple-system, "Segoe UI", Roboto, sans-serif';
         const rowRight = [];  // 행별 마지막 라벨의 오른쪽 끝
         const MAX_LABEL_ROWS = 3;  // 행이 늘수록 막대 영역을 덮으므로 상한 (레벨 최대 5개)
         labelSpots.forEach(s => {
             const tw = ctx.measureText(s.label).width;
-            const half = tw / 2 + 4;
+            const half = tw / 2 + 6;
             const cx = Math.max(padX + half, Math.min(plotRight - half, s.x));
             let row = rowRight.findIndex(r => cx - half >= r + 6);
             if (row === -1 && rowRight.length < MAX_LABEL_ROWS) { row = rowRight.length; rowRight.push(-Infinity); }
             if (row === -1) row = rowRight.indexOf(Math.min(...rowRight));  // 상한 도달 시 가장 여유 있는 행 재사용
-            const ly = 42 + row * 18;
-            ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
+            const ly = 45 + row * 21;
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
+            ctx.strokeStyle = s.color;
+            ctx.lineWidth = 1;
             ctx.beginPath();
-            _gRoundRect(ctx, cx - half, ly - 11, tw + 8, 14, 4);
+            _gRoundRect(ctx, cx - half, ly - 13, tw + 12, 17, 4);
             ctx.fill();
+            ctx.stroke();
             ctx.fillStyle = s.color;
             ctx.textAlign = 'center';
             ctx.fillText(s.label, cx, ly);
