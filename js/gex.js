@@ -635,7 +635,18 @@ function renderGex(g, _spot, levels) {
     const pinText = _gIsNum(g.abs_pin_strike)
         ? `${_gFmt(g.abs_pin_strike, 0)}${_gIsNum(g.abs_pin_val) ? ` (${g.abs_pin_val}M$)` : ''}`
         : _gNA;
-    _gSetText('gex-abs-pin', pinText);
+    // 자석 강도 라벨 (백엔드 상대 지표 판정) — 강함은 밝게, 약함은 한 단계
+    // 흐리게 하되 가독성은 유지. 허용 값만 표시 (응답 오염 방지).
+    const pinEl = _g$('gex-abs-pin');
+    const pinStrength = ['강함', '보통', '약함'].includes(g.abs_pin_strength)
+        ? g.abs_pin_strength : null;
+    if (pinEl && pinStrength && _gIsNum(g.abs_pin_strike)) {
+        const sColor = pinStrength === '강함' ? '#fbbf24'
+            : (pinStrength === '약함' ? '#94a3b8' : '#c7d2fe');
+        pinEl.innerHTML = `${pinText} <span style="color:${sColor}">· ${pinStrength}</span>`;
+    } else {
+        _gSetText('gex-abs-pin', pinText);
+    }
     // Max Pain 표시 (10)
     _gSetText('gex-max-pain', _gIsNum(g.max_pain) ? _gFmt(g.max_pain, 1) + wallDist(g.max_pain) : _gNA);
 
