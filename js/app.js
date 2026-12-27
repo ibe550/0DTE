@@ -10,11 +10,16 @@ let _lastQuoteRenderSeq = 0;
 let _lastFullRenderSeq = 0;
 
 function toggleDetailEvidence() {
-    const panel = $('detail-evidence-panel'), arrow = $('evidence-arrow'), txt =$('evidence-toggle-text');
+    const panel = $('detail-evidence-panel'), arrow = $('evidence-arrow'), txt = $('evidence-toggle-text');
+    if (!panel) return;
     if (panel.classList.contains('hidden')) {
-        panel.classList.remove('hidden'); arrow.style.transform = 'rotate(180deg)'; txt.innerText = '클릭하여 접기';
+        panel.classList.remove('hidden');
+        if (arrow) arrow.style.transform = 'rotate(180deg)';
+        if (txt) txt.innerText = '클릭하여 접기';
     } else {
-        panel.classList.add('hidden'); arrow.style.transform = 'rotate(0deg)'; txt.innerText = '클릭하여 펼치기';
+        panel.classList.add('hidden');
+        if (arrow) arrow.style.transform = 'rotate(0deg)';
+        if (txt) txt.innerText = '클릭하여 펼치기';
     }
 }
 
@@ -34,7 +39,7 @@ function renderDirection(d) {
         setText('dir-summary', (d && d.reason) ? d.reason : '실시간 봉 데이터를 가져오지 못해 방향을 판단할 수 없습니다.');
         setText('dir-source', 'Source N/A'); setText('tf-match-pct', NA); setTone('dir-top-score', 'text-slate-500');
         $('dir-head').className = 'flex items-center space-x-1.5 text-xs sm:text-sm lg:text-base font-bold text-slate-300';
-        $('dir-gauge-pin').style.left = '50\%';$('dir-gauge-pin').className = 'absolute top-0 bottom-0 w-2 md:w-2.5 bg-slate-400 rounded shadow';
+        $('dir-gauge-pin').style.left = '50%'; $('dir-gauge-pin').className = 'absolute top-0 bottom-0 w-2 md:w-2.5 bg-slate-400 rounded shadow';
         tfKeys.forEach(k => { setText(`tf-${k}-status`, NA); setText(`tf-${k}-score`, NA); setTone(`tf-${k}-status`, 'text-slate-500'); setTone(`tf-${k}-label`, 'text-slate-300'); });
         list.innerHTML = '';
         return;
@@ -44,7 +49,8 @@ function renderDirection(d) {
     $('dir-head').className = `flex items-center space-x-1.5 text-xs sm:text-sm lg:text-base font-bold ${tc}`;
     setText('dir-summary', d.summary); setText('dir-source', `Source ${d.source}`); $('dir-source').title = d.source;
     setText('tf-match-pct', d.match_pct);
-    $('dir-gauge-pin').style.left = `${Math.max(2, Math.min(98, ((d.score + 6) / 12) * 100))}%`;
+    $('dir-gauge-pin').style.left = isNum(d.score)
+        ? `${Math.max(2, Math.min(98, ((d.score + 6) / 12) * 100))}%` : '50%';
     $('dir-gauge-pin').className = `absolute top-0 bottom-0 w-2 md:w-2.5 rounded shadow ${d.tone === 'bull' ? 'bg-emerald-400' : (d.tone === 'bear' ? 'bg-rose-400' : 'bg-slate-400')}`;
 
     tfKeys.forEach(k => {
@@ -166,8 +172,9 @@ function renderReversal(r) {
     if (!r || !r.available) { panel.classList.add('hidden'); _revPrevConfAt = undefined; return; }
     panel.classList.remove('hidden');
     const badge = $('rev-badge');
-    const segTxt = r.seg_dir === 'up' ? `현재 추세 ▲ 상승 · ${r.seg_from || ''}부터 ${r.seg_change > 0 ? '+' : ''}${r.seg_change}pt`
-        : (r.seg_dir === 'down' ? `현재 추세 ▼ 하락 · ${r.seg_from || ''}부터 ${r.seg_change}pt` : '뚜렷한 추세 없음');
+    const segChgTxt = isNum(r.seg_change) ? `${r.seg_change > 0 ? '+' : ''}${r.seg_change}pt` : NA;
+    const segTxt = r.seg_dir === 'up' ? `현재 추세 ▲ 상승 · ${r.seg_from || ''}부터 ${segChgTxt}`
+        : (r.seg_dir === 'down' ? `현재 추세 ▼ 하락 · ${r.seg_from || ''}부터 ${segChgTxt}` : '뚜렷한 추세 없음');
     const defTxt = (r.defense != null && r.seg_dir) ? ` · 방어선 ${Number(r.defense).toLocaleString()}` : '';
     const flips = r.flips || [];
     const lf = flips.length ? flips[flips.length - 1] : null;
@@ -227,11 +234,11 @@ function renderVpHist(vp) {
     if (!bins.length) { box.innerHTML = ''; return; }
     const maxV = Math.max.apply(null, bins.map(b => b.v));
     const poc = vp.poc, val = vp.val, vah = vp.vah;
-    // 최대 15행으로 제한해 한 칸씩 크게 표시
+    // 최대 15행으로 제한해 한 칸씩 크게 표시 (POC 행은 홀수 인덱스여도 항상 유지)
     let rows = bins.slice().reverse(); // 고가 → 저가
-    while (rows.length > 15) rows = rows.filter((_, i) => i % 2 === 0);
+    while (rows.length > 15) rows = rows.filter((b, i) => i % 2 === 0 || b.p === poc);
     box.innerHTML = rows.map(b => {
-        const w = Math.max(3, Math.round(b.v / maxV * 100));
+        const w = maxV > 0 ? Math.max(3, Math.min(100, Math.round(b.v / maxV * 100))) : 0;
         const isPoc = b.p === poc;
         const inVA = b.p >= val && b.p <= vah;
         const barCls = isPoc ? 'bg-emerald-400' : (inVA ? 'bg-sky-500' : 'bg-slate-600');
@@ -262,11 +269,18 @@ async function fetchRealMarketData(force = false, part = 'full') {
 
     try {
         const headers = (typeof authHeaders === 'function') ? authHeaders() : {};
+        const reqAuth = headers.Authorization || '';
         const url = isQ ? `${API_URL}?part=quotes` : `${API_URL}?cvd_tf=${currentCvdTf}&rsi_tf=${currentCvdTf}`;
         const res = await fetch(url, { signal: ctrl.signal, headers: headers });
         if (res.status === 401) {
-            // 더 새로운 요청이 이미 시작됐으면 그쪽 결과로 판단 (오래된 401이 신선한 세션을 잠그지 않게)
-            if (mySeq === st.seq && startSeq === _reqStartSeq && typeof handleAuthExpired === 'function') handleAuthExpired();
+            // quotes/full 병렬 폴링이라 "가장 최근 시작 요청"만 인정하면 다른 쪽이
+            // 새로 시작했다는 이유만으로 진짜 만료를 놓친다. 대신 토큰 동일성으로 판정:
+            // 요청 당시 토큰이 현재 토큰과 같고(= 재로그인으로 바뀌지 않았고),
+            // 이 요청보다 늦게 시작해 성공 렌더된 응답이 없을 때만 만료로 처리한다.
+            const curAuth = (typeof authHeaders === 'function') ? (authHeaders().Authorization || '') : '';
+            const laterSuccess = Math.max(_lastQuoteRenderSeq, _lastFullRenderSeq) > startSeq;
+            if (window.__AUTH_VERIFIED__ && reqAuth === curAuth && !laterSuccess
+                && typeof handleAuthExpired === 'function') handleAuthExpired();
             return;
         }
         if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
@@ -333,8 +347,9 @@ window.startAppPolling = function () {
     _pollStarted = true;
     // CNBC 시세는 잠금 해제 후에만 시작 (quotes.js가 인증 전 호출을 차단함)
     if (typeof fetchCnbcMacroQuotes === 'function') fetchCnbcMacroQuotes(true);
+    // 초기에는 full 1회만 (full 응답에 quotes 전체 포함 — 동시 이중 요청 방지).
+    // quotes는 아래 인터벌 주기(10초)부터 시작한다.
     fetchRealMarketData(true);
-    fetchRealMarketData(true, 'quotes');
     setInterval(() => fetchRealMarketData(false), FULL_POLL_MS);
     setInterval(() => fetchRealMarketData(false, 'quotes'), POLL_MS);
 };
