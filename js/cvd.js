@@ -47,6 +47,7 @@ function fmtYAxisVol(shares) {
 function fmtSignedM(shares) {
     if (shares === null || shares === undefined || isNaN(shares)) return '--';
     var s = fmtVolM(shares);
+    if (s === '0' || s === '-0') return '0'; // 미세 양수/음수의 '+0'·'-0' 표기 방지
     return (shares > 0 ? '+' : '') + s;
 }
 
@@ -54,14 +55,33 @@ function formatEtTime(unixSec) {
 
     if (!unixSec) return '--';
 
-    return new Date(unixSec * 1000)
+    // hourCycle 'h23'으로 자정을 00으로 고정한다. hour12:false만으로는
+    // 일부 브라우저(Chrome/Safari)에서 자정 구간이 24:00~24:59로 찍힌다.
+    var s = new Date(unixSec * 1000)
         .toLocaleTimeString(
             'en-US',
             {
                 timeZone: 'America/New_York',
-                hour12: false,
+                hourCycle: 'h23',
                 hour: '2-digit',
                 minute: '2-digit'
+            }
+        );
+    return s.replace(/^24:/, '00:'); // h23 미지원 환경 방어
+}
+
+// 봉 자체의 ET 날짜(MM/DD). session_date는 야간에 "12/26 18:00"이나
+// "12/26 18:00→12/27 09:30"처럼 시각이 섞인 문자열이라 날짜로 쓸 수 없고,
+// 야간 세션은 자정을 넘으므로 봉 시각에서 직접 뽑는 게 정확하다.
+function formatEtDate(unixSec) {
+    if (!unixSec) return '';
+    return new Date(unixSec * 1000)
+        .toLocaleDateString(
+            'en-US',
+            {
+                timeZone: 'America/New_York',
+                month: '2-digit',
+                day: '2-digit'
             }
         );
 }
@@ -72,6 +92,11 @@ var _cvdFetchSeq = 0;
 var _cvdFetchCtrl = null;
 var _cvdFetchInFlight = false;
 var _cvdFetchTf = null;
+// TF 전환 직후 fetchRealMarketData(풀 조회)가 새 TF 응답을 가져오는 중이다.
+// 그 사이 구 TF 응답이 먼저 도착해 renderCvd가 TF 불일치를 감지해도
+// fetchCvdData로 풀 요청을 중복 발송하지 않도록 표시해 둔다.
+var _cvdTfSwitchTf = null;
+var _cvdTfSwitchUntil = 0;
 
 function fetchCvdData(tf, onData) {
     var mySeq = ++_cvdFetchSeq;
@@ -127,6 +152,14 @@ function changeCvdTimeframe(tf) {
     // 풀 엔드포인트는 한 번만 호출한다. fetchRealMarketData가 cvd_tf·rsi_tf를
     // 함께 보내 CVD와 RSI 배지를 같은 응답으로 갱신하므로, 별도 CVD 조회 후
     // 다시 풀 조회를 때리는 이중 호출을 하지 않는다 (Vercel/Schwab 쿼터 절약).
+    // 이전 TF로 나가 있던 CVD 전용 조회는 취소하고, 풀 조회가 새 TF를
+    // 가져오는 동안 구 TF 응답이 와도 중복 재조회하지 않게 표시한다.
+    // (풀 조회 타임아웃 30초 + 여유. 만료 후에는 기존 재조회 경로로 복귀)
+    _cvdFetchSeq++;
+    if (_cvdFetchCtrl) { _cvdFetchCtrl.abort(); _cvdFetchCtrl = null; }
+    _cvdFetchInFlight = false;
+    _cvdTfSwitchTf = currentCvdTf;
+    _cvdTfSwitchUntil = Date.now() + 35000;
     if (typeof fetchRealMarketData === 'function') {
         fetchRealMarketData(true);
     } else {
@@ -183,8 +216,11 @@ function clearCvdStale(reason) {
 }
 
 function renderCvd(cvd) {
-    if (!cvd) return;
+    // 백엔드가 cvd: null을 내리면 이전 세션 막대·수치를 남기지 않고 비운다
+    // (낡은 데이터를 현재처럼 보여주는 것보다 N/A가 낫다).
+    if (!cvd) { clearCvdStale(); return; }
     if (cvd.cvd && !cvd.bars) cvd = cvd.cvd;
+    if (!cvd) { clearCvdStale(); return; }
 
     var bars = cvd.bars || cvd.series || cvd.data || cvd.candles || [];
     if (!Array.isArray(bars) || bars.length === 0) { clearCvdStale(); return; }
@@ -196,14 +232,18 @@ function renderCvd(cvd) {
     if (symTag && incomingSource.indexOf(expectedTag) === -1) {
         // 같은 TF 요청이 이미 진행 중이면 그 응답이 올바른 TF를 그리므로 중복 재조회하지 않음
         if (_cvdFetchInFlight && _cvdFetchTf === currentCvdTf) return;
+        // TF 전환 직후 풀 조회가 새 TF를 가져오는 중이면 그 응답을 기다린다
+        if (_cvdTfSwitchTf === currentCvdTf && Date.now() < _cvdTfSwitchUntil) return;
         fetchCvdData(currentCvdTf, function(d) { if (d && d.cvd) renderCvdDirect(d.cvd); });
         return;
     }
 
+    _cvdTfSwitchTf = null; // 올바른 TF 응답 도착 — 전환 대기 종료
     renderCvdDirect(cvd);
 }
 
 function renderCvdDirect(cvd) {
+    if (!cvd) { clearCvdStale(); return; }
     var bars = cvd.bars || [];
     if (!bars.length) { clearCvdStale(); return; }
     currentCvdData = cvd;
@@ -218,7 +258,6 @@ function renderCvdDirect(cvd) {
     safeSet('cvd-x-caption', 'Time (Eastern Time, ET) · ' + tfLabel + ' Intervals');
 
     var sessMode = cvd.session_mode || (cvd.is_prior ? 'prior_rth' : 'rth_live');
-    var isOvernightSess = sessMode.indexOf('overnight') === 0;
     var priorBadge = document.getElementById('cvd-prior-badge');
     if (priorBadge) {
         priorBadge.classList.remove('hidden');
@@ -266,9 +305,11 @@ function renderCvdDirect(cvd) {
 
     var tStart = formatEtTime(firstBar.t);
     var tEndFull = cvd.last_bar_time || (formatEtTime(lastBar.t) + ':00 ET');
-    var sDate = cvd.session_date || (cvd.data_time ? cvd.data_time.split(' ')[0] : '');
+    // session_date는 야간에 시각이 섞인 문자열이라 날짜로 쓰지 않는다.
+    // 마지막 봉의 ET 날짜를 쓰고, 봉별 표시는 inspectAt에서 봉마다 뽑는다.
+    var sDate = formatEtDate(lastBar.t);
 
-    safeSet('cvd-agg-range', cvd.aggregate_range || (sDate + ' 정규장 (' + tStart + ' ~ ' + tEndFull + ') · ' + bars.length + '개 ' + tfLabel + ' 봉'));
+    safeSet('cvd-agg-range', cvd.aggregate_range || (formatEtDate(firstBar.t) + ' (' + tStart + ' ~ ' + tEndFull + ') · ' + bars.length + '개 ' + tfLabel + ' 봉'));
     safeSet('cvd-data-desc', cvd.data_desc || ('ES 정규장 · ' + srcLabel + ' · 체결 압력 CVD (BVC 추정치)'));
 
     var pill = document.getElementById('cvd-status-pill');
@@ -568,7 +609,9 @@ function initCvdInteraction() {
 
         var vShares = Number(bar.vol !== undefined ? bar.vol : (bar.volume || 0)) * cvdBarsCache.unitMult;
         safeSet('cvd-inspect-label', '선택 봉');
-        safeSet('cvd-last-time', (cvdBarsCache.sDate ? cvdBarsCache.sDate + ' ' : '') + formatEtTime(bar.t) + ':00 ET');
+        // 봉 자체의 날짜 사용 — 야간 세션은 자정을 넘어 날짜가 바뀐다
+        var barDate = formatEtDate(bar.t);
+        safeSet('cvd-last-time', (barDate ? barDate + ' ' : '') + formatEtTime(bar.t) + ':00 ET');
         safeSet('cvd-inspect-sub', bar.is_bull ? '매수 우세 봉' : '매도 우세 봉');
         safeSet('cvd-recent-vol', fmtVolM(vShares));
         safeSet('cvd-inspect-cvd', fmtSignedM(barCvdShares(bar, cvdBarsCache.unitMult)));
@@ -586,14 +629,37 @@ function initCvdInteraction() {
 
     svg.addEventListener('mousemove', function(e) { inspectAt(e.clientX); });
     svg.addEventListener('mouseleave', resetInspect);
-    // 모바일 터치 지원
+    // 모바일 터치 지원. 세로 스크롤로 판별되면 선택 봉 표시를 풀고
+    // 이후 이동은 무시한다. 스크롤 시 브라우저는 touchend 대신
+    // touchcancel을 보내므로 그것도 반드시 받아 상태를 되돌린다.
+    var touchStartX = null, touchStartY = null, touchScrolling = false;
     svg.addEventListener('touchstart', function(e) {
-        if (e.touches.length > 0) inspectAt(e.touches[0].clientX);
+        if (e.touches.length > 0) {
+            touchStartX = e.touches[0].clientX;
+            touchStartY = e.touches[0].clientY;
+            touchScrolling = false;
+            inspectAt(e.touches[0].clientX);
+        }
     }, { passive: true });
     svg.addEventListener('touchmove', function(e) {
-        if (e.touches.length > 0) inspectAt(e.touches[0].clientX);
+        if (e.touches.length === 0 || touchScrolling) return;
+        var dx = Math.abs(e.touches[0].clientX - (touchStartX || 0));
+        var dy = Math.abs(e.touches[0].clientY - (touchStartY || 0));
+        if (dy > 10 && dy > dx) { // 세로 스크롤 의도 — 선택 상태 해제
+            touchScrolling = true;
+            resetInspect();
+            return;
+        }
+        inspectAt(e.touches[0].clientX);
     }, { passive: true });
-    svg.addEventListener('touchend', resetInspect);
+    function endTouch() {
+        touchStartX = null;
+        touchStartY = null;
+        touchScrolling = false;
+        resetInspect();
+    }
+    svg.addEventListener('touchend', endTouch);
+    svg.addEventListener('touchcancel', endTouch);
 }
 
 document.addEventListener('DOMContentLoaded', function() {
