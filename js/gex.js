@@ -92,13 +92,31 @@ function _gPriceToX(strikes, padX, stepX, px) {
 // ─────────────────────────────────────────────────────────────
 function drawGexBarChart() {
     const canvas = _g$('gex-chart-canvas');
-    if (!canvas || !currentGexData || !currentGexData.by_strike || !currentGexData.by_strike.length) return;
+    if (!canvas || !currentGexData || !currentGexData.by_strike || !currentGexData.by_strike.length) {
+        chartBars = [];
+        chartStepX = 0;
+        return;
+    }
 
     const ctx = canvas.getContext('2d');
+    if (!ctx) {
+        chartBars = [];
+        chartStepX = 0;
+        return;
+    }
     if (!canvas.style.width) { canvas.style.width = '100%'; canvas.style.height = '100%'; }
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return;
+    if (rect.width === 0 || rect.height === 0) {
+        // 숨김 상태에서는 이전 막대 좌표로 툴팁이 뜨지 않게 비우고,
+        // 다시 보일 때 같은 크기여도 resize 핸들러가 건너뛰지 않게 기록을 지운다.
+        chartBars = [];
+        chartStepX = 0;
+        _gLastDrawSize = null;
+        const tt = _g$('gex-chart-tooltip');
+        if (tt) tt.classList.add('hidden');
+        return;
+    }
 
     canvas.width = rect.width * dpr;
     canvas.height = rect.height * dpr;
@@ -130,6 +148,15 @@ function drawGexBarChart() {
     );
     const padX = Math.ceil(yLabelW) + 24;
     const plotRight = w - 16;
+
+    // 초협소 폭/높이에서는 stepX·drawH가 0 이하가 돼 라벨 간격 계산과
+    // 막대 좌표가 깨지므로, 그리지 않고 이전 막대 좌표만 비운다.
+    if (plotRight - padX <= 0 || drawH <= 0) {
+        chartBars = [];
+        chartStepX = 0;
+        ctx.clearRect(0, 0, w, h);
+        return;
+    }
 
     ctx.clearRect(0, 0, w, h);
 
@@ -178,6 +205,18 @@ function drawGexBarChart() {
     const strikeLabelW = Math.max(...strikes.map(s => ctx.measureText(String(s.strike)).width), 1);
     const labelEvery = Math.max(1, Math.ceil((strikeLabelW + 4) / stepX));
 
+    // 핀 배지는 labelEvery와 무관하게 항상 그리므로, 배지 박스와 겹치는
+    // 인접 행사가 라벨은 건너뛴다 (좁은 화면에서 숫자끼리 겹치는 것 방지).
+    const pinBoxes = [];
+    strikes.forEach((s, idx) => {
+        if (currentGexData.abs_pin_strike && Math.abs(currentGexData.abs_pin_strike - s.strike) < 2) {
+            ctx.font = `bold ${xFontPx + 1}px monospace`;
+            const pinW = ctx.measureText(String(s.strike)).width + 12;
+            const cx = Math.max(pinW / 2, Math.min(w - pinW / 2, padX + (idx + 0.5) * stepX));
+            pinBoxes.push({ idx, cx, half: pinW / 2 });
+        }
+    });
+
     strikes.forEach((s, idx) => {
         const x = padX + (idx + 0.5) * stepX;
         const { c: cGex, p: pGex } = _gStrikeGex(s);
@@ -199,24 +238,28 @@ function drawGexBarChart() {
             ctx.fill();
         }
 
-        const isPin = currentGexData.abs_pin_strike && Math.abs(currentGexData.abs_pin_strike - s.strike) < 2;
+        const pinBox = pinBoxes.find(b => b.idx === idx);
         ctx.textAlign = 'center';
-        if (isPin) {
+        if (pinBox) {
             ctx.font = `bold ${xFontPx + 1}px monospace`;
-            const pinW = ctx.measureText(String(s.strike)).width + 12;
+            const pinW = pinBox.half * 2;
             ctx.fillStyle = '#312e81';
             ctx.strokeStyle = '#818cf8';
             ctx.lineWidth = 1.5;
             ctx.beginPath();
-            _gRoundRect(ctx, x - pinW / 2, h - padBottom + 6, pinW, 20, 5);
+            _gRoundRect(ctx, pinBox.cx - pinW / 2, h - padBottom + 6, pinW, 20, 5);
             ctx.fill();
             ctx.stroke();
             ctx.fillStyle = '#e0e7ff';
-            ctx.fillText(String(s.strike), x, h - padBottom + 20);
+            ctx.fillText(String(s.strike), pinBox.cx, h - padBottom + 20);
         } else if (idx % labelEvery === 0) {
             ctx.font = `bold ${xFontPx}px monospace`;
-            ctx.fillStyle = '#f1f5f9';
-            ctx.fillText(String(s.strike), x, h - padBottom + 19);
+            const labelHalf = ctx.measureText(String(s.strike)).width / 2;
+            const overlapsPin = pinBoxes.some(b => Math.abs(x - b.cx) < labelHalf + b.half + 2);
+            if (!overlapsPin) {
+                ctx.fillStyle = '#f1f5f9';
+                ctx.fillText(String(s.strike), x, h - padBottom + 19);
+            }
         }
 
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.6)';
@@ -474,8 +517,9 @@ function _gMarketHolidays(y) {
     return new Set(list.map(t => _gDateKey(t.y, t.m, t.d)));
 }
 function _gIsHoliday(y, m, d) {
-    const key = _gDateKey(y, m, d);
-    return _gMarketHolidays(y).has(key) || _gMarketHolidays(y - 1).has(key);
+    // 관측 휴장이 해를 넘어가는 경우가 없어(12/25 토→12/24 금, 일→12/26 월,
+    // 신년 토요일은 대체 휴장 없음) 당해 연도만 조회하면 된다 (백엔드와 동일).
+    return _gMarketHolidays(y).has(_gDateKey(y, m, d));
 }
 function _gIsTradingDay(y, m, d) {
     const wd = _gWeekday(y, m, d);
@@ -585,7 +629,13 @@ let _gMetaState = null;
 function _gRenderMeta() {
     if (!_gMetaState) return;
     const s = _gMetaState;
-    _gSetText('gex-meta', `${s.expiration} (${s.dteLabel}) · 행사가 ${s.strikeCount}개 · ${expiryCountdownText(s.expiration)}` + (s.note ? ` · ${s.note}` : ''));
+    // 만기 경과 시 카운트다운이 빈 문자열이라, 있는 조각만 구분자로 잇는다
+    // (빈 구분자 "·  ·"나 끝의 "· " 노출 방지).
+    const parts = [`${s.expiration} (${s.dteLabel})`, `행사가 ${s.strikeCount}개`];
+    const countdown = expiryCountdownText(s.expiration);
+    if (countdown) parts.push(countdown);
+    if (s.note) parts.push(s.note);
+    _gSetText('gex-meta', parts.join(' · '));
 }
 setInterval(() => { if (_gMetaState && currentGexData) _gRenderMeta(); }, 60000);
 
@@ -598,6 +648,8 @@ function renderGex(g, _spot, levels) {
         ['gex-oi-skew', 'gex-put-call', 'gex-levels', 'gex-regime'].forEach(id => {
             const el = _g$(id); if (el) el.classList.add('hidden');
         });
+        const _pcVol = _g$('gex-pc-vol');
+        if (_pcVol) _pcVol.style.color = '';
         if (note) { note.classList.remove('hidden'); note.innerText = (g && g.reason) || 'GEX 데이터를 불러올 수 없습니다.'; }
         // stale 방지: 이전 세션의 차트·마커·배너를 모두 초기화 (어제의 월을 오늘로 오판 방지)
         currentGexData = null;
@@ -682,9 +734,13 @@ function renderGex(g, _spot, levels) {
             _gSetText('gex-pc-vol', _gIsNum(vr) ? vr.toFixed(2) : _gNA);
             _gSetText('gex-pc-oi', _gIsNum(or) ? or.toFixed(2) : _gNA);
             const volEl = _g$('gex-pc-vol');
-            if (volEl && _gIsNum(vr)) volEl.style.color = vr >= 1.2 ? '#fda4af' : (vr <= 0.7 ? '#6ee7b7' : '#e2e8f0');
+            // vol_ratio만 결측이면 N/A가 이전 경고 색상으로 남지 않게 초기화
+            if (volEl) volEl.style.color = _gIsNum(vr)
+                ? (vr >= 1.2 ? '#fda4af' : (vr <= 0.7 ? '#6ee7b7' : '#e2e8f0')) : '';
         } else {
             pcBox.classList.add('hidden');
+            const volEl = _g$('gex-pc-vol');
+            if (volEl) volEl.style.color = '';
         }
     }
 
@@ -733,7 +789,7 @@ function renderGex(g, _spot, levels) {
     // EM Bar & Marker — 상태에 맞게 표시/숨김 명시 (null 월·플립 잔류, 현재가 마커 영구 숨김 방지)
     const spot = currentSpotPrice;
     const em = _gIsNum(g.em_pt) ? g.em_pt : null;
-    if (_gIsNum(spot) && em) {
+    if (_gIsNum(spot) && em !== null && em > 0) {
         const minScale = spot - em * 2.2, maxScale = spot + em * 2.2;
         _gSetText('scale-min', minScale.toFixed(0));
         _gSetText('scale-max', maxScale.toFixed(0));
