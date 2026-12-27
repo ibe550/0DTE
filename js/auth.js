@@ -15,8 +15,20 @@ const AUTH_DISABLED = false;
 let _authToken = null;        // 클로저 보관 (window 전역에 올리지 않음)
 let _loginInFlight = false;
 let _logoutInFlight = false;
+let _cachedDeviceId = null;   // localStorage 차단 환경에서도 탭 세션 동안 동일 ID 유지
+
+// app.js의 API_URL 재사용. app.js가 auth.js보다 뒤에 로드되므로 호출 시점에 읽고,
+// 로드 실패 등으로 미정의면 기본 Vercel URL로 폴백 (빈 문자열이면 GitHub Pages
+// 정적 경로 /api/login으로 요청이 나가 로그인 자체가 불가능해진다 — cvd.js와 동일 방식)
+function _authApiBase() {
+    const url = (typeof API_URL !== "undefined" && API_URL)
+        ? API_URL
+        : "https://0-dte-seven.vercel.app/api/market-data";
+    return url.replace(/\/api\/market-data.*$/, "");
+}
 
 function getDeviceId() {
+    if (_cachedDeviceId) return _cachedDeviceId;
     let id = null;
     try { id = localStorage.getItem(DEVICE_ID_KEY); } catch (e) {}
     if (!id) {
@@ -31,6 +43,7 @@ function getDeviceId() {
         }
         try { localStorage.setItem(DEVICE_ID_KEY, id); } catch (e) {}
     }
+    _cachedDeviceId = id;
     return id;
 }
 
@@ -64,7 +77,10 @@ function _isPlausibleToken(t) {
 function showAuthOverlay(msg) {
     const overlay = document.getElementById("auth-overlay");
     const err = document.getElementById("auth-error");
-    if (err && msg) { err.innerText = msg; err.classList.remove("hidden"); }
+    if (err) {
+        if (msg) { err.innerText = msg; err.classList.remove("hidden"); }
+        else { err.innerText = ""; err.classList.add("hidden"); } // 이전 에러 문구 잔류 방지
+    }
     if (overlay) overlay.classList.remove("hidden");
     window.__AUTH_VERIFIED__ = false;
     _clearStoredToken();
@@ -113,25 +129,27 @@ async function checkAuth() {
 async function doLogout() {
     if (_logoutInFlight) return;
     _logoutInFlight = true;
-    const apiBase = (typeof API_URL !== "undefined" && API_URL)
-        ? API_URL.replace(/\/api\/market-data.*$/, "")
-        : "";
+    const apiBase = _authApiBase();
+    // 헤더를 먼저 복사한 뒤 인증 상태를 즉시 내린다. 요청 완료 후에만 내리면
+    // 그 사이 폴링이 서버에서 이미 지워진 토큰으로 401을 받아, 직접 로그아웃했는데도
+    // "세션이 만료되었습니다" 문구가 뜬다 (app.js 401 처리는 __AUTH_VERIFIED__로 판정)
+    const headers = { "Content-Type": "application/json", ...authHeaders() };
+    window.__AUTH_VERIFIED__ = false;
+    _clearStoredToken();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
     try {
         await fetch(apiBase + "/api/logout", {
             method: "POST",
-            headers: { "Content-Type": "application/json", ...authHeaders() },
+            headers: headers,
             signal: ctrl.signal,
         });
     } catch (e) {
-        // 서버 해제 실패/타임아웃이어도 로컬 토큰은 반드시 지운다
+        // 서버 해제 실패/타임아웃이어도 로컬 토큰은 이미 지워진 상태
     } finally {
         clearTimeout(timer);
         _logoutInFlight = false;
     }
-    window.__AUTH_VERIFIED__ = false;
-    _clearStoredToken();
     showAuthOverlay();
 }
 
@@ -163,9 +181,7 @@ async function handleAuthSubmit(e) {
     if (err) { err.classList.add("hidden"); }
     if (btn) { btn.disabled = true; btn.innerText = "확인 중..."; }
     try {
-        const apiBase = (typeof API_URL !== "undefined" && API_URL)
-            ? API_URL.replace(/\/api\/market-data.*$/, "")
-            : "";
+        const apiBase = _authApiBase();
         const doLoginFetch = (force) => {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 15000);
@@ -197,8 +213,8 @@ async function handleAuthSubmit(e) {
             hideAuthOverlay();
             if (typeof window.startAppPolling === "function") {
                 window.startAppPolling();
-            } else if (typeof fetchMarketData === "function") {
-                fetchMarketData();
+            } else if (typeof fetchRealMarketData === "function") {
+                fetchRealMarketData(true);
             }
         } else {
             const msg = (data && data.error) || "로그인 실패";
