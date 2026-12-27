@@ -17,9 +17,15 @@ const HIT_TO_RECOVER = 3;
 const _esc = (s) => (typeof escapeHtml === 'function')
     ? escapeHtml(s)
     : String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const _fetchT = (url, opts, ms) => (typeof fetchWithTimeout === 'function')
-    ? fetchWithTimeout(url, opts, ms)
-    : fetch(url, opts || {});
+const _fetchT = (url, opts, ms) => {
+    if (typeof fetchWithTimeout === 'function') return fetchWithTimeout(url, opts, ms);
+    // utils.js가 없어도 타임아웃은 지킨다 — 안 그러면 응답이 멈출 때
+    // _cnbcInFlight가 영구 true로 고착돼 CNBC 폴링이 죽는다.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms || 15000);
+    return fetch(url, Object.assign({}, opts || {}, { signal: ctrl.signal }))
+        .finally(() => clearTimeout(timer));
+};
 
 // CNBC 폴백 실제 상태 — 안내 문구가 거짓이 되지 않게 추적
 // _cnbcOk: null=아직 결과 없음(대기), true=최근 성공, false=최근 실패
@@ -117,7 +123,7 @@ function renderQuote(pfx, q, opts = {}) {
         return;
     }
     setText(pfx + '-price', fmt(q.price, 2));
-    const dir = opts.invert ? -q.change : q.change;
+    const dir = isNum(q.change) ? (opts.invert ? -q.change : q.change) : null; // -null은 -0이라 결측이 보합 색으로 둔갑함
     const chg = isNum(q.change) ? `${sgn(q.change)}${opts.pct && isNum(q.change_pct) ? ` (${sgn(q.change_pct)}%)` : ''}` : NA;
     setText(pfx + '-change', chg);
     setTone(pfx + '-price', toneOf(dir));
@@ -125,10 +131,6 @@ function renderQuote(pfx, q, opts = {}) {
     const s = $(pfx + '-source');
     if (s) { s.innerText = srcShort(q.source); s.title = q.source || ''; }
 
-}
-
-function renderYields(y) {
-    return;
 }
 
 function renderRsi(r) {
@@ -173,6 +175,7 @@ function renderRsiChart(rc) {
     if (!wrap || !path) return;
     const s = (rc && Array.isArray(rc.series)) ? rc.series : [];
     if (s.length < 2) {
+        _lastRsiChart = null; // resize 때 숨긴 과거 차트가 되살아나지 않게
         // 숨길 때 이전 선·라벨·현재값이 남지 않게 전부 비운다
         wrap.classList.add('hidden');
         path.setAttribute('d', '');
@@ -180,7 +183,7 @@ function renderRsiChart(rc) {
         if (divG) while (divG.firstChild) divG.removeChild(divG.firstChild);
         if (vGrid) vGrid.innerHTML = '';
         if (xEl) xEl.innerHTML = '';
-        if (valEl) valEl.textContent = '--';
+        if (valEl) { valEl.textContent = '--'; valEl.className = 'text-[10px] sm:text-xs font-mono font-bold text-slate-500'; }
         return;
     }
     wrap.classList.remove('hidden');
@@ -266,7 +269,10 @@ function renderRsiChart(rc) {
     }
     // 현재값 + 상태 색.
     const cur = s[s.length - 1];
-    if (valEl && isNum(cur)) {
+    if (valEl && !isNum(cur)) {
+        valEl.textContent = '--';
+        valEl.className = 'text-[10px] sm:text-xs font-mono font-bold text-slate-500';
+    } else if (valEl && isNum(cur)) {
         valEl.textContent = `RSI ${cur.toFixed(1)}` + (cur >= 70 ? ' (과매수)' : cur <= 30 ? ' (과매도)' : '');
         valEl.className = 'text-[10px] sm:text-xs font-mono font-bold ' +
             (cur >= 70 ? 'text-rose-300' : cur <= 30 ? 'text-emerald-300' : 'text-violet-300');
@@ -282,7 +288,14 @@ function renderRsiChart(rc) {
     const sel = [];
     for (let i = 0; i < s.length; i++) {
         const t = times[i] || '';
-        if (t.endsWith(':00') || dayBreak.has(i)) sel.push(i);
+        if (!(t.endsWith(':00') || dayBreak.has(i))) continue;
+        // 날짜 경계(↷09:30)와 다음 정각(10:00)처럼 너무 가까우면 겹친다 — 최소 8봉 간격, 경계 라벨 우선
+        const prev = sel[sel.length - 1];
+        if (prev !== undefined && i - prev < 8) {
+            if (dayBreak.has(i) && !dayBreak.has(prev)) sel[sel.length - 1] = i;
+            continue;
+        }
+        sel.push(i);
     }
     // 처음/마지막은 가장 가까운 시간 라벨과 40분(8봉) 이상 떨어졌을 때만 포함 (겹침 방지).
     if (sel.length === 0 || sel[0] - 0 >= 8) sel.unshift(0);
@@ -329,27 +342,51 @@ function _ensureAudioCtx() {
         const Ctx = window.AudioContext || window.webkitAudioContext;
         if (!Ctx) return null;
         if (!_audioCtx) _audioCtx = new Ctx();
-        if (_audioCtx.state === 'suspended') _audioCtx.resume();
+        if (_audioCtx.state === 'suspended') {
+            const pr = _audioCtx.resume(); // 비동기 — 직후에도 state는 suspended일 수 있다
+            if (pr && pr.catch) pr.catch(() => {});
+        }
         return _audioCtx;
     } catch (e) { return null; }
+}
+
+// 밀린 쇼크 경보 재생 — pending을 먼저 비워 중복 재생 방지
+function _flushPendingBeep() {
+    if (!_pendingBeep || !soundOn) return;
+    if (!_audioCtx || _audioCtx.state !== 'running') return;
+    _pendingBeep = false;
+    shockBeep();
 }
 
 // 사용자 제스처에서 컨텍스트를 깨워둔다 (특히 iOS Safari는 제스처 밖 생성이 차단됨)
 function _unlockAudio() {
     const ctx = _ensureAudioCtx();
-    if (ctx && ctx.state === 'running' && _pendingBeep && soundOn) {
-        _pendingBeep = false;
-        shockBeep();
-    }
+    if (!ctx) return;
+    if (ctx.state === 'running') { _flushPendingBeep(); return; }
+    const pr = ctx.resume();
+    if (pr && pr.then) pr.then(_flushPendingBeep).catch(() => {});
 }
 document.addEventListener('pointerdown', _unlockAudio);
 document.addEventListener('keydown', _unlockAudio);
 
-function _beep(freq, dur, delay) {
+function _beep(freq, dur, delay, isShock) {
     try {
         const ctx = _ensureAudioCtx();
         if (!ctx) return;
-        if (ctx.state !== 'running') { _pendingBeep = true; return; }
+        if (ctx.state !== 'running') {
+            // _pendingBeep은 쇼크 경보 전용 — 확인음·전환음이 세팅하면
+            // 다음 터치 때 쇼크 없이 3연음이 울린다.
+            if (isShock) {
+                _pendingBeep = true;
+                const pr = ctx.resume();
+                if (pr && pr.then) pr.then(_flushPendingBeep).catch(() => {});
+            } else {
+                // 일반 비프는 resume 완료 후 그 소리만 한 번 재생
+                const pr = ctx.resume();
+                if (pr && pr.then) pr.then(() => { if (soundOn && ctx.state === 'running') _beep(freq, dur, delay); }).catch(() => {});
+            }
+            return;
+        }
         const o = ctx.createOscillator(), g = ctx.createGain();
         o.connect(g); g.connect(ctx.destination);
         o.frequency.value = freq; o.type = 'sine';
@@ -361,7 +398,7 @@ function _beep(freq, dur, delay) {
         o.onended = () => { try { o.disconnect(); g.disconnect(); } catch (e) {} };
     } catch (e) {}
 }
-function shockBeep() { _beep(880, 0.22, 0); _beep(880, 0.22, 0.28); _beep(1318, 0.4, 0.56); }
+function shockBeep() { _beep(880, 0.22, 0, true); _beep(880, 0.22, 0.28, true); _beep(1318, 0.4, 0.56, true); }
 function initSoundToggle() {
     const btn = document.getElementById('sound-toggle');
     if (!btn || btn.dataset.bound) return;
@@ -428,25 +465,13 @@ function renderShockAlert(alert) {
     }
 }
 
-// part=full이 띄운 "시세 N초 전" 지연 경고를 part=quotes 경량 응답이 지우지 않게 보존
-let _fullStaleNote = '';
-let _fullStaleAt = 0;
-
 function renderStatus(data) {
     if (!data) return;
     const badge = $('global-source-badge');
     const summary = data.source_summary || '';
-    const isFull = ('shock_alert' in data) || ('direction' in data);
-    if (isFull) {
-        const m = summary.match(/· 시세 \d+초 전/);
-        _fullStaleNote = m ? m[0] : '';
-        _fullStaleAt = Date.now();
-        if (badge) badge.innerText = `Source: ${summary}`;
-    } else {
-        // 경량 응답에는 지연 문구가 없으므로, 최근 full 경고가 있으면 붙여서 유지
-        const keep = (_fullStaleNote && Date.now() - _fullStaleAt < 120000 && !summary.includes('시세')) ? ` ${_fullStaleNote}` : '';
-        if (badge) badge.innerText = `Source: ${summary}${keep}`;
-    }
+    // part=quotes 경량 응답도 cache_age>30이면 "· 시세 N초 전"을 직접 넣어 보내므로
+    // (main.py 확인) full 경고를 따로 보존하면 복구 후에도 최대 2분간 거짓 경고가 남는다.
+    if (badge) badge.innerText = `Source: ${summary}`;
     const status = data.schwab_status || '';
     // 헤더 버전 배지는 백엔드가 내려주는 실제 배포 버전을 표시 (하드코딩 방지)
     if (data.dashboard_version) {
