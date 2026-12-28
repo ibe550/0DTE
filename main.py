@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v34"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v34 2026-12-27 (사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v35"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v35 2026-12-28 (방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -6052,7 +6052,26 @@ def detect_trend_reversal(spy_5m_bars, ratio, vwap_calc, cvd_det, spx_p, now_et,
     return out
 
 
-def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data, ma_stage=None):
+def _direction_basis_note(now_et):
+    """방향 카드 기준 라벨 (표시 전용, 2026-12-28 James).
+    프리장/장외에는 전날 정규장 봉이 EMA 배경으로 남아 갭이 희석되고,
+    SPX RSI는 직전 종가에 멈춰 있다. 개장 초반도 전날 배경이 섞인다.
+    점수 계산은 건드리지 않고 기준만 밝힌다."""
+    if now_et is None:
+        return None
+    mins = now_et.hour * 60 + now_et.minute
+    trading = now_et.weekday() < 5 and not _is_market_holiday(now_et)
+    if trading and 570 <= mins < 630:
+        return "개장 초반 · 전날 배경 섞임"
+    if trading and mins >= _market_close_min(now_et):
+        return "장 마감 후 · 직전 정규장 배경 포함 · RSI 당일 종가 기준"
+    if not _is_rth(now_et):
+        return "전일 배경 포함 · 프리장 갭 미반영 · RSI 전일 종가 기준"
+    return None
+
+
+def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data, ma_stage=None,
+                    now_et=None):
     avail = {k: v for k, v in tf_results.items() if v}
     if not avail:
         return {"available": False, "source": "N/A", "reason": "실시간 봉 수집 불가"}
@@ -6174,6 +6193,27 @@ def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data, ma_
             }
         )
 
+    # 요약 문구는 실제 CVD 톤을 보고 쓴다 (2026-12-28 James 사진: CVD 매도
+    # 우세인데 종합 tone만 보고 "체결 압력이 상승 쪽"으로 찍히던 문제).
+    # 모멘텀(종합 tone)과 체결 압력(CVD 톤)이 다르면 분리해서 표시한다.
+    _mom_txt = "상승" if tone == "bull" else ("하락" if tone == "bear" else "중립")
+    if cvd_tone is None:
+        _why = "전일 세션 값이라 반영하지 않았습니다" if (cvd_data and cvd_data.get("is_prior")) \
+            else "반영할 기준 데이터가 없습니다"
+        summary = f"단기 모멘텀은 {_mom_txt} 쪽입니다. 체결 압력(CVD)은 {_why}. {match_pct}% 일치."
+    elif cvd_tone == tone:
+        summary = (f"단기 모멘텀과 체결 압력이 모두 중립입니다. {match_pct}% 일치."
+                   if tone == "flat" else
+                   f"단기 모멘텀과 체결 압력이 {_mom_txt} 쪽입니다. {match_pct}% 일치.")
+    else:
+        _cvd_txt = ("매수 우세" if cvd_tone == "bull"
+                    else ("매도 우세" if cvd_tone == "bear" else "중립"))
+        summary = (f"단기 모멘텀은 {_mom_txt}이나, 체결 압력(CVD)은 {_cvd_txt}입니다. "
+                   f"{match_pct}% 일치.")
+    basis_note = _direction_basis_note(now_et)
+    if basis_note:
+        summary += f" ({basis_note})"
+
     return {
         "available": True,
         "score": _score_r,
@@ -6181,7 +6221,8 @@ def build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_data, ma_
         "status": label,
         "tone": tone,
         "match_pct": match_pct,
-        "summary": f"단기 모멘텀과 체결 압력이 {'상승' if tone=='bull' else ('하락' if tone=='bear' else '중립')} 쪽입니다. {match_pct}% 일치.",
+        "summary": summary,
+        "basis_note": basis_note,
         "tfs": {k: ({**avail[k], "source": tf_sources.get(k)} if k in avail else None) for k in ("1h", "15m", "5m", "1m")},
         "evidence": evidence,
         "source": "Charles Schwab (SPY) · 0DTE EMA(5/13/21)·VWAP·ES CVD 결합",
@@ -7483,10 +7524,19 @@ def get_market_data(request: Request, rsi_tf: str = "1H", cvd_tf: str = "10m", p
         rs = rsi_series([c["c"] for c in spx_r["candles"]])
         if rs:
             cur = rs[-1]
+            # SPX 지수는 정규장 외에 멈춰 있어 RSI가 직전 종가 기준이다 (표시 전용)
+            _rsi_basis = None
+            if not _is_rth_now:
+                _mins = now_et.hour * 60 + now_et.minute
+                _rsi_basis = ("당일 종가 기준"
+                              if (now_et.weekday() < 5 and not _is_market_holiday(now_et)
+                                  and _mins >= _market_close_min(now_et))
+                              else "전일 종가 기준")
             rsi = {
                 "val": cur,
                 "status": "과매수" if cur >= 70 else ("과매도" if cur <= 30 else ("상승" if cur >= 55 else ("하락" if cur <= 45 else "중립"))),
                 "source": f"{spx_r['source']} · Wilder RSI(14)",
+                "basis_note": _rsi_basis,
             }
 
     # RSI 차트 (2026-11-27, James 요청 — 전화기 TradingView RSI 패널 수준):
@@ -7582,7 +7632,7 @@ def get_market_data(request: Request, rsi_tf: str = "1H", cvd_tf: str = "10m", p
     except Exception:
         logger.exception("ma stage failed")
     direction = build_direction(tf_results, tf_sources, spx_p, vwap_calc, c1h, cvd_fixed,
-                                ma_stage=ma_stage)
+                                ma_stage=ma_stage, now_et=now_et)
     if ma_events and _rth_now:
         _dispatch_alert(send_telegram_ma_alert, ma_events, ma_stage, spx_p, now_et, ratio)
 
