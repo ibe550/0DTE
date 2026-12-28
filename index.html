@@ -6,7 +6,7 @@
     <!-- CSP (감사 S4): 인라인 스크립트/핸들러를 전부 제거해 script-src에서 'unsafe-inline'을 뺐다.
          'unsafe-eval'은 Tailwind Play CDN이 브라우저에서 JIT 컴파일(Function())하는 데 필요해 유지.
          connect-src는 실제 호출 대상(백엔드 API·CNBC)만 허용 — 공개 프록시 경유는 제거됨. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.tailwindcss.com 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://0-dte-seven.vercel.app https://*.vercel.app https://quote.cnbc.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.tailwindcss.com 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://0-dte-seven.vercel.app https://quote.cnbc.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'">
     <meta name="referrer" content="no-referrer">
     <title>SPX 0DTE DEFENDER</title>
     <!-- Tailwind Play CDN: 버전 고정(3.4.17). 이 CDN은 파일이 고정되지 않아 SRI 해시를
@@ -108,10 +108,10 @@
             </span>
             <span id="dashboard-version" class="text-[10px] lg:text-xs bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded font-mono">dashboard-…</span>
             <span id="global-source-badge" class="text-[9px] lg:text-xs bg-indigo-950 text-indigo-300 border border-indigo-800/80 px-1.5 py-0.5 rounded font-semibold">Connecting...</span>
-            <span class="relative">
+            <div class="relative inline-block">
                 <span id="presence-chip" class="hidden cursor-pointer text-[9px] lg:text-xs bg-emerald-950 text-emerald-300 border border-emerald-800/80 px-1.5 py-0.5 rounded font-semibold whitespace-nowrap"></span>
                 <div id="presence-pop" class="hidden absolute left-0 top-full mt-1 z-50 bg-slate-900 border border-slate-700 rounded-lg p-2 shadow-2xl min-w-[150px]"></div>
-            </span>
+            </div>
             <span id="breadth-chip" class="hidden text-[9px] lg:text-xs bg-slate-800 text-slate-300 border border-slate-700 px-1.5 py-0.5 rounded font-semibold whitespace-nowrap" title="RSP(동일가중) vs SPY(시가총액 가중) 당일 등락"></span>
             <button id="sound-toggle" title="쇼크 소리 알림 켜기/끄기" class="text-[11px] lg:text-sm bg-slate-800 hover:bg-slate-700 border border-slate-700 px-1.5 py-0.5 rounded transition-colors">🔇</button>
             <button id="logout-btn" title="로그아웃 (기기 바인딩 해제)" class="text-[11px] lg:text-sm bg-slate-800 hover:bg-slate-700 border border-slate-700 px-1.5 py-0.5 rounded transition-colors">🚪</button>
@@ -253,7 +253,7 @@
             <div class="card p-1.5 sm:p-2.5 lg:p-3.5 flex flex-col justify-between">
                 <div class="flex justify-between items-start">
                     <span class="text-[9px] sm:text-[11px] lg:text-xs text-slate-200 font-semibold">USO (OIL ETF)</span>
-                    <span id="uso-source" class="text-[8px] sm:text-[10px] lg:text-[11px] text-indigo-300 bg-slate-800/80 px-1 rounded truncate">CNBC (USO)</span>
+                    <span id="uso-source" class="text-[8px] sm:text-[10px] lg:text-[11px] text-indigo-300 bg-slate-800/80 px-1 rounded truncate">--</span>
                 </div>
                 <div id="uso-price" class="text-sm sm:text-lg md:text-xl lg:text-2xl font-bold text-slate-500 tracking-tight my-0.5 truncate">--</div>
                 <div id="uso-change" class="text-[8px] sm:text-xs lg:text-sm font-semibold text-slate-500 truncate">--</div>
@@ -624,7 +624,7 @@
 <!-- 모듈 스크립트 순차 로드 (모바일 강제 새로고침 캐시 버스팅 적용) -->
     <script src="js/auth.js?v=2.6"></script>
     <script src="js/utils.js?v=1.3"></script>
-    <script src="js/quotes.js?v=2.26"></script>
+    <script src="js/quotes.js?v=2.27"></script>
     <script src="js/gex.js?v=2.16"></script>
     <script src="js/cvd.js?v=2.16"></script>
     <script src="js/events.js?v=1.3"></script>
