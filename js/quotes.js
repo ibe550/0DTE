@@ -150,8 +150,11 @@ function renderRsi(r) {
     // 시간봉은 백엔드가 실제 계산한 기준(r.source)을 표시한다.
     // CVD 선택값(window.currentCvdTf)을 읽으면 클릭 직후·초기 로딩 때 실제 기준과 어긋난다.
     const m = typeof r.source === 'string' ? r.source.match(/\b(1H|1m|5m|10m|15m|30m)\b/) : null;
-    badge.innerText = m ? `RSI ${val} (${statusText}) · ${m[1]}` : `RSI ${val} (${statusText})`;
-    badge.title = r.source || '';
+    // 정규장 외에는 SPX RSI가 직전 종가에 멈춰 있다 — 배지에 기준을 밝힌다
+    const basis = (typeof r.basis_note === 'string' && r.basis_note)
+        ? ` · ${r.basis_note.replace(/ 기준$/, '')}` : ''; // 배지는 짧게, 전체 문구는 title·요약에
+    badge.innerText = (m ? `RSI ${val} (${statusText}) · ${m[1]}` : `RSI ${val} (${statusText})`) + basis;
+    badge.title = [r.source, r.basis_note].filter(Boolean).join(' · ');
 }
 
 // RSI 차트 (2026-11-27, James 요청 — 전화기 TradingView RSI 패널 수준).
