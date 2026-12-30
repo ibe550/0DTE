@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v36"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v36 2026-12-30 (이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v37"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v37 2026-12-30 (대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -3445,15 +3445,26 @@ def _check_leader_news(spx_p, now_et, budget_sec=7.0):
 
 # ── 대형주 뉴스 자체 감시 알람 (2026-12-23 James 요청) ──
 # 기존 ±3% 가격 알람은 뉴스가 나와도 가격이 안 움직이면 침묵한다.
-# 이 알람은 신선한 헤드라인 자체가 트리거다. James 선호(확실한 알람
-# 한 번 > 자주 오는 알람)에 맞춰 스팸 방지를 겹으로 건다:
+# James 선호(확실한 알람 한 번 > 자주 오는 알람)에 맞춰 스팸 방지를
+# 겹으로 건다:
 #   ① 헤드라인 나이 30분 이내만 후보 (발행 시각 확인 불가면 제외)
 #   ② 재료성 키워드 필터 통과한 것만 (아래 목록, 보수적으로 유지 —
 #      놓치는 것보다 스팸이 더 나쁘다). 헤드라인에 회사명/티커가
 #      실제로 등장해야 하고, 넓은 키워드는 회사명 인접 문맥 전용
 #      (2026-12-24 무관 기사 오탐 3건 후 추가)
-#   ③ 같은 헤드라인 해시 KV 원자 선점 (가격 알람과 해시 공유)
-#   ④ 종목당 2시간 쿨다운, 사이클당 최대 2건
+#   ③ 가격 반응 확인 (2026-12-30 James 요청): 헤드라인만으로는
+#      보내지 않는다. 발행 후 20분 창 안에서 종목이 시장(SPY) 대비
+#      평소 변동(당일 1분봉 실현변동성) 기준을 넘게 움직여야 하고,
+#      헤드라인 성격(호재/악재)과 반대 방향 움직임은 제외한다.
+#      RSS 지연으로 헤드라인이 15분쯤 늦게 도착하는 경우가 있어
+#      1분봉으로 발행 시점부터 소급 측정한다. 미확인 후보는 해시·
+#      쿨다운을 선점하지 않고 다음 사이클에 재평가한다 (30분 창
+#      만료 시 자연 소멸). 거래정지·파산만 가격 확인 생략 — 정지
+#      중에는 가격이 안 움직여 확인 자체가 불가능하고, 파산은
+#      확정 사건이라 기다릴 이유가 없다. 실적·가이던스는 확정
+#      재료라 기준을 낮춰 확인한다.
+#   ④ 같은 헤드라인 해시 KV 원자 선점 (가격 알람과 해시 공유)
+#   ⑤ 종목당 2시간 쿨다운, 사이클당 최대 2건
 #      (단, 실적·가이던스 변경·거래정지·파산은 쿨다운 우회)
 # 장 마감 후 차단은 _tg_send 게이트, 휴장일은 여기서도 차단한다.
 # check_shock가 정규장만 도므로 장전 뉴스는 개장 직후 30분 안에 든
@@ -3461,6 +3472,12 @@ def _check_leader_news(spx_p, now_et, budget_sec=7.0):
 _NEWS_WATCH_MAX_AGE_SEC = 30 * 60
 _NEWS_WATCH_COOLDOWN_SEC = 2 * 3600
 _NEWS_WATCH_MAX_PER_CYCLE = 2
+_NEWS_WATCH_REACT_WINDOW_SEC = 20 * 60  # 발행 후 가격 반응 측정 창
+_NEWS_WATCH_REACT_K = 2.5        # 평소 변동(창 길이로 스케일) 배수
+_NEWS_WATCH_REACT_K_PRIO = 1.8   # 실적·가이던스 등 확정 재료
+_NEWS_WATCH_REACT_FLOOR = 0.35   # 시장 대비 최소 움직임 (%p)
+_NEWS_WATCH_REACT_FLOOR_PRIO = 0.25
+_NEWS_WATCH_REACT_CAP = 0.9      # 변동성 큰 종목 기준 상한 (%p)
 _NEWS_WATCH_CACHE_TTL = 240.0   # 크론 5분 주기보다 짧게 — 매 사이클 신선 조회
 _NEWS_WATCH_ERR_TTL = 90.0
 
@@ -3701,6 +3718,165 @@ def _news_watch_priority(title):
     return bool(title and _NEWS_WATCH_PRIORITY_RE.search(title))
 
 
+# 가격 확인 생략 사건: 거래정지는 가격이 안 움직여 확인 불가,
+# 파산은 확정 사건이라 기다릴 이유가 없다 (2026-12-30 설계).
+_NEWS_WATCH_IMMEDIATE_RE = re_lib.compile(
+    r"\b(?:trading halt|halts? trading|(?:shares|stock|trading) halted|"
+    r"bankruptcy|chapter 11)\b",
+    re_lib.IGNORECASE)
+
+# 헤드라인 성격 분류 — 가격 반응 방향 대조용. 양쪽 다 걸리거나
+# 어느 쪽도 아니면 중립(방향 무관, 크기만 확인)으로 본다.
+_NEWS_WATCH_BEAR_RE = re_lib.compile(
+    r"\b(?:misses|missed|falls? short|profit warning|recalls?|recalled|"
+    r"investigat\w*|probes?|probed|lawsuits?|sues?|sued|antitrust|"
+    r"sanctions?|bans? on|layoffs?|job cuts|downgrades?|downgraded|"
+    r"resigns?|resigned|steps? down|ousted|fraud|charged with|"
+    r"export (?:controls?|restrictions?|ban)|tariffs?|strike|"
+    r"(?:lowers?|lowered|cuts?|cut|slashes?|withdraws?|withdrew)"
+    r" (?:its |the |full-year )?(?:outlook|guidance|forecast)|"
+    r"(?:cuts?|cut|suspends?|suspended) (?:its )?dividend)\b",
+    re_lib.IGNORECASE)
+_NEWS_WATCH_BULL_RE = re_lib.compile(
+    r"\b(?:beats?|tops?|topped|exceeds?|"
+    r"(?:raises?|raised|reaffirms?) (?:its |the |full-year )?"
+    r"(?:outlook|guidance|forecast)|"
+    r"(?:wins?|won|awarded|lands?|landed|secures?|secured|signs?|signed)"
+    r" (?:a |an |the |new |major |multi-year |"
+    r"\$[\d.]+ ?(?:billion|million) )*(?:contract|order)|"
+    r"fda (?:approval|approves?|approved|clearance|clears?)|"
+    r"regulatory (?:approval|clearance)|"
+    r"upgrades?|upgraded|buyback|"
+    r"(?:raises?|increases?) (?:its )?dividend)\b",
+    re_lib.IGNORECASE)
+
+
+def _news_watch_sentiment(title):
+    """헤드라인 성격: +1 호재 / -1 악재 / 0 중립·혼합."""
+    title = _news_watch_match_title(title)
+    bear = bool(_NEWS_WATCH_BEAR_RE.search(title))
+    bull = bool(_NEWS_WATCH_BULL_RE.search(title))
+    if bear and not bull:
+        return -1
+    if bull and not bear:
+        return 1
+    return 0
+
+
+def _news_watch_intraday(sym):
+    """당일 1분봉 종가 목록 [(ts, close)]와 전일 종가. 실패 시 None.
+    가격 반응 소급 측정용 — 후보 종목과 SPY만 조회한다."""
+    try:
+        r = _http().get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+            "?interval=1m&range=1d",
+            headers=HEADERS, timeout=2.5)
+        res = ((r.json().get("chart", {}).get("result") or [{}])[0] or {})
+        meta = res.get("meta") or {}
+        closes = (((res.get("indicators", {}) or {}).get("quote")
+                   or [{}])[0] or {}).get("close") or []
+        stamps = res.get("timestamp") or []
+        bars = [(stamps[i], closes[i]) for i in range(min(len(stamps),
+                                                          len(closes)))
+                if closes[i] is not None]
+        if not bars:
+            return None
+        prev = num(meta.get("chartPreviousClose")
+                   or meta.get("previousClose"))
+        return {"bars": bars, "prev_close": prev}
+    except Exception:
+        logger.warning("news watch intraday fetch failed: %s", sym,
+                       exc_info=True)
+        return None
+
+
+def _bar_close_at(bars, ts):
+    """ts 이전(포함) 마지막 봉 종가와 그 봉 시각. 없으면 (None, None)."""
+    px = px_ts = None
+    for b_ts, close in bars:
+        if b_ts > ts:
+            break
+        px, px_ts = close, b_ts
+    return px, px_ts
+
+
+def _news_watch_reaction(sym_bars, spy_bars, pub_ts, now_ts, sentiment,
+                         priority):
+    """헤드라인 발행 후 가격 반응 확인.
+
+    발행 시점 종가 → min(지금, 발행+20분) 종가의 종목 등락에서
+    같은 구간 SPY 등락을 뺀 시장 대비 움직임(excess, %p)이
+    평소 변동 기준을 넘고 헤드라인 성격과 방향이 맞으면 확인.
+    기준 = max(하한, min(상한, k × 발행 전 1분봉 실현변동성 ×
+    √창길이분)). 고정 %만으로 자르지 않고 종목 평소 변동에 맞춘다.
+    반환: 확인 시 dict, 미확인/데이터 부족 시 None (다음 사이클
+    재평가 — 호출부는 해시·쿨다운을 선점하지 않는다)."""
+    if not sym_bars or not spy_bars:
+        return None
+    end_ts = min(now_ts, pub_ts + _NEWS_WATCH_REACT_WINDOW_SEC)
+    if end_ts - pub_ts < 60:
+        return None  # 발행 직후 — 반응이 쌓일 때까지 기다린다
+
+    def _move(data):
+        base, base_ts = _bar_close_at(data["bars"], pub_ts)
+        if base is None:
+            # 발행이 개장 전이면 전일 종가가 기준 (개장 갭 포함 측정)
+            base, base_ts = data.get("prev_close"), pub_ts
+        end, end_bar_ts = _bar_close_at(data["bars"], end_ts)
+        if not base or not end or end_bar_ts is None:
+            return None
+        # 종료 봉이 창 끝보다 3분 이상 낡았으면 데이터 지연으로 보고
+        # 이번 사이클은 보류한다 (낡은 가격으로 확정하지 않는다).
+        # 단, 창이 이미 끝난 뒤(소급 측정)에는 해당 봉이 정답이다.
+        if now_ts <= pub_ts + _NEWS_WATCH_REACT_WINDOW_SEC \
+                and end_ts - end_bar_ts > 180:
+            return None
+        return (end - base) / base * 100.0, base_ts, end_bar_ts
+
+    sym_mv = _move(sym_bars)
+    spy_mv = _move(spy_bars)
+    if not sym_mv or not spy_mv:
+        return None
+    stock_pct = sym_mv[0]
+    excess = stock_pct - spy_mv[0]
+    minutes = max(1.0, min(_NEWS_WATCH_REACT_WINDOW_SEC / 60.0,
+                           (sym_mv[2] - sym_mv[1]) / 60.0))
+    # 발행 전 최대 90분 1분 수익률 표준편차 = 평소 1분 변동성.
+    # 발행 후 구간은 반응 자체라 기준 계산에서 제외한다.
+    rets = []
+    bars = sym_bars["bars"]
+    for i in range(1, len(bars)):
+        if bars[i][0] > pub_ts:
+            break
+        if bars[i][0] < pub_ts - 90 * 60:
+            continue
+        if bars[i - 1][1]:
+            rets.append((bars[i][1] - bars[i - 1][1]) / bars[i - 1][1]
+                        * 100.0)
+    if len(rets) >= 15:
+        mean = sum(rets) / len(rets)
+        var = sum((x - mean) ** 2 for x in rets) / len(rets)
+        sigma = var ** 0.5
+    else:
+        sigma = None  # 개장 직후 등 표본 부족 — 하한/상한만으로 판정
+    k = _NEWS_WATCH_REACT_K_PRIO if priority else _NEWS_WATCH_REACT_K
+    floor = (_NEWS_WATCH_REACT_FLOOR_PRIO if priority
+             else _NEWS_WATCH_REACT_FLOOR)
+    threshold = floor
+    if sigma is not None:
+        threshold = max(floor, min(_NEWS_WATCH_REACT_CAP,
+                                   k * sigma * (minutes ** 0.5)))
+    if sentiment > 0 and excess < threshold:
+        return None
+    if sentiment < 0 and excess > -threshold:
+        return None
+    if sentiment == 0 and abs(excess) < threshold:
+        return None
+    return {"stock_pct": stock_pct, "excess": excess,
+            "threshold": threshold, "minutes": minutes,
+            "sigma": sigma}
+
+
 def _news_watch_cd_mem_active(sym, now_ts):
     """메모리 쿨다운 선체크. 만료된 항목은 지워 오래된 만료 시각이
     남지 않게 한다. True여도 해시는 선점하지 않은 상태라 영구
@@ -3802,8 +3978,11 @@ def _leader_headlines_fresh_peek(sym):
     return False, []
 
 
-def send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et, deadline=None):
-    """대형주 속보 텔레그램. 장 마감 후 차단은 _tg_send 게이트가 한다."""
+def send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et,
+                                   deadline=None, reaction=None):
+    """대형주 속보 텔레그램. 장 마감 후 차단은 _tg_send 게이트가 한다.
+    reaction이 있으면 왜 보냈는지(가격 반응 수치)를 문구에 넣고,
+    없으면 가격 확인 생략 사건(거래정지·파산)임을 밝힌다."""
     if _is_market_holiday(now_et):
         return {"status": "skipped", "reason": "휴장일"}
     token = os.environ.get("TELEGRAM_BOT_TOKEN") or ""
@@ -3813,10 +3992,17 @@ def send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et, deadline=N
     age_min = max(0.0, (time.time() - hl["pub_ts"]) / 60.0)
     src = f" ({hl['source']})" if hl.get("source") else ""
     sym_txt = f"{sym} ({name})" + (f" {pct:+.1f}%" if pct is not None else "")
+    if reaction:
+        react_txt = (f"헤드라인 후 {reaction['minutes']:.0f}분 "
+                     f"{sym} {reaction['stock_pct']:+.2f}% · "
+                     f"시장 대비 {reaction['excess']:+.2f}%p")
+    else:
+        react_txt = "가격 확인 생략 (거래정지·파산)"
     msg = _tg_msg(
         f"📰 대형주 속보 · {sym} · {now_et.strftime('%H:%M')} ET",
         [("종목", sym_txt),
          ("뉴스", f"{hl['title']}{src} · {age_min:.0f}분 전"),
+         ("반응", react_txt),
          ("SPX", f"{spx_p:,.2f}" if spx_p else "N/A")],
     )
     results = _tg_send(token, chat_ids, msg, timeout=10, deadline=deadline)
@@ -3826,9 +4012,11 @@ def send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et, deadline=N
 
 
 def _check_leader_news_watch(spx_p, now_et, budget_sec=6.0):
-    """뉴스 자체 감시: 30분 이내 재료성 헤드라인이 뜨면 속보 발송.
-    가격 알람(_check_leader_news) 뒤에 실행돼 같은 헤드라인은 해시
-    선점으로 한 번만 나간다. 단계 전체 6초 데드라인."""
+    """뉴스 자체 감시: 30분 이내 재료성 헤드라인 + 발행 후 20분 창
+    가격 반응(시장 대비 평소 변동 초과, 방향 일치)이 확인될 때만
+    속보 발송. 거래정지·파산은 가격 확인 생략. 가격 알람
+    (_check_leader_news) 뒤에 실행돼 같은 헤드라인은 해시 선점으로
+    한 번만 나간다. 단계 전체 6초 데드라인."""
     if now_et.weekday() >= 5 or _is_market_holiday(now_et):
         return None
     if budget_sec < 2.5:
@@ -3886,6 +4074,54 @@ def _check_leader_news_watch(spx_p, now_et, budget_sec=6.0):
         # 최우선 먼저, 그다음 신선한 순
         candidates.sort(key=lambda c: (not c[0], c[1]))
 
+        # 가격 반응 확인 (2026-12-30): 헤드라인만으로는 보내지 않는다.
+        # 후보 종목 + SPY 1분봉을 병렬 조회해 발행 후 20분 창의
+        # 시장 대비 움직임을 소급 측정한다. 미확인 후보는 해시·
+        # 쿨다운 선점 없이 버려져 다음 사이클에 재평가되고, 30분
+        # 창이 만료되면 자연히 사라진다. 거래정지·파산만 생략.
+        _react_futs = {}
+        _need_spy = False
+        for _prio, _age, sym, _name, hl in candidates:
+            if _NEWS_WATCH_IMMEDIATE_RE.search(
+                    _news_watch_match_title(hl["title"])):
+                continue
+            _need_spy = True
+            if sym not in _react_futs:
+                _react_futs[sym] = _ext_submit(_news_watch_intraday, sym)
+        if _need_spy:
+            _react_futs["SPY"] = _ext_submit(_news_watch_intraday, "SPY")
+        _bars = {}
+        if _react_futs:
+            # 발송 예산(선점+전송)을 남기고 최대 2.5초만 기다린다
+            _react_deadline = min(time.time() + 2.5, _deadline - 2.5)
+            for _s, _f in _react_futs.items():
+                _remain = _react_deadline - time.time()
+                if not _f or _remain <= 0:
+                    _bars[_s] = None
+                    continue
+                try:
+                    _bars[_s] = _f.result(timeout=_remain)
+                except Exception:
+                    _bars[_s] = None
+        _confirmed = []
+        for _prio, _age, sym, name, hl in candidates:
+            if _NEWS_WATCH_IMMEDIATE_RE.search(
+                    _news_watch_match_title(hl["title"])):
+                _confirmed.append((_prio, _age, sym, name, hl, None))
+                continue
+            _reaction = _news_watch_reaction(
+                _bars.get(sym), _bars.get("SPY"), hl["pub_ts"], now_ts,
+                _news_watch_sentiment(hl["title"]), _prio)
+            if _reaction:
+                _confirmed.append((_prio, _age, sym, name, hl, _reaction))
+            else:
+                logger.info(
+                    "news watch held (no price reaction): %s %s",
+                    sym, hl["title"][:80])
+        candidates = _confirmed
+        if not candidates:
+            return None
+
         # 속보 표시에 등락률을 붙인다. 보통은 바로 앞 가격 알람 단계가
         # 같은 캐시(yahoo_leader:rth:*)를 채워 둬 히트한다. 미스인
         # 후보 종목만 병렬로 보충 조회하되 대기는 1.5초로 묶는다 —
@@ -3893,7 +4129,7 @@ def _check_leader_news_watch(spx_p, now_et, budget_sec=6.0):
         # single-flight라 가격 단계 조회가 진행 중이면 그 결과를 공유한다.
         pct_by_sym = {}
         _pct_futs = {}
-        for _prio, _age, sym, _name, _hl in candidates:
+        for _prio, _age, sym, _name, _hl, _reaction in candidates:
             if sym in pct_by_sym or sym in _pct_futs:
                 continue
             _q = _cache_peek(f"yahoo_leader:rth:{sym}", max_age=600)
@@ -3916,7 +4152,7 @@ def _check_leader_news_watch(spx_p, now_et, budget_sec=6.0):
                 if isinstance(_q, dict) and isinstance(_q.get("pct"), (int, float)):
                     pct_by_sym[sym] = _q["pct"]
 
-        for _prio, _age, sym, name, hl in candidates:
+        for _prio, _age, sym, name, hl, _reaction in candidates:
             if len(sent) >= _NEWS_WATCH_MAX_PER_CYCLE:
                 break
             if not _tg_budget_ok(_deadline):
@@ -3954,7 +4190,8 @@ def _check_leader_news_watch(spx_p, now_et, budget_sec=6.0):
                 if isinstance(_q, dict) and isinstance(_q.get("pct"), (int, float)):
                     pct = _q["pct"]
             res = send_telegram_news_watch_alert(sym, name, pct, hl, spx_p, now_et,
-                                                 deadline=_deadline - 0.8)
+                                                 deadline=_deadline - 0.8,
+                                                 reaction=_reaction)
             if res.get("status") in ("error", "skipped"):
                 # 발송 실패 시 선점 해제해 다음 사이클 재시도
                 _rel_to = max(0.3, min(4.0, _deadline - time.time()))
@@ -3981,7 +4218,9 @@ def _check_leader_news_watch(spx_p, now_et, budget_sec=6.0):
                 # KV 오류/미설정(cd is None): 메모리가 유일한 쿨다운
                 _guard_put(_NEWS_WATCH_CD_MEM, sym, time.time() + _NEWS_WATCH_COOLDOWN_SEC)
             sent.append({"symbol": sym, "headline": hl["title"],
-                         "priority": bool(_prio)})
+                         "priority": bool(_prio),
+                         "excess": (round(_reaction["excess"], 2)
+                                    if _reaction else None)})
     except Exception:
         logger.exception("news watch check failed")
     return sent or None
