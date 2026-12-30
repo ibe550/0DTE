@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v35"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v35 2026-12-28 (방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v36"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v36 2026-12-30 (이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -2477,15 +2477,44 @@ HIGH_IMPACT_KEYWORDS = [
 ]
 
 
+def _speech_speaker_profile(title_en):
+    """발언 이벤트의 발언자 분류 (2026-12-30, James 요청).
+
+    의도: 제목에서 연준으로 확인되는 경우에만 연준 문구를 쓴다. 예전에는
+    FED_SPEAKERS에 없는 발언자(예: President Trump Speaks)까지 기본값
+    "연준 위원"으로 찍혀 대통령 발언에 연준 문구가 붙었다.
+    대통령/트럼프는 "대통령", 그 외 발언자는 이름을 추정하지 않는
+    중립 문구(name="")로 둔다. 반환: (speaker_key, profile dict)
+    """
+    t_lower = (title_en or "").lower()
+    speaker_key = next((k for k in FED_SPEAKERS if k in t_lower), None)
+    if speaker_key:
+        return speaker_key, FED_SPEAKERS[speaker_key]
+    if "fomc press conference" in t_lower:
+        return None, {"name": "연준 의장", "stance": "FOMC 기자회견", "note": "금리 경로·정책 문구 주의"}
+    if "fomc" in t_lower or "federal reserve" in t_lower or re_lib.search(r"\bfed\b", t_lower):
+        return None, {"name": "연준 위원", "stance": "통화정책 위원", "note": "금리 발언 주의"}
+    if "vice president" in t_lower:
+        return None, {"name": "부통령", "stance": "백악관 발언", "note": "시장 영향 주의"}
+    # ECB President 등 타 기관 총재를 대통령으로 오인하지 않게 기관 표기는 제외
+    if "trump" in t_lower or (
+        re_lib.search(r"\bpresident\b", t_lower)
+        and not any(w in t_lower for w in ["ecb", "boj", "bank of", "european central"])
+    ):
+        return None, {"name": "대통령", "stance": "백악관 발언", "note": "시장 영향 주의"}
+    return None, {"name": "", "stance": "주요 발언 일정", "note": "시장 영향 주의"}
+
+
 def evaluate_econ_result(title_en, actual_str, forecast_str, previous_str, is_passed, elapsed_sec, market_reaction, deadline=None):
     t_lower = title_en.lower()
     is_speech = any(w in t_lower for w in ["speaks", "speech", "testifies", "press conference", "panel"])
 
     if is_speech:
-        speaker_key = next((k for k in FED_SPEAKERS if k in t_lower), None)
-        spk = FED_SPEAKERS.get(speaker_key, {"name": "연준 위원", "stance": "통화정책 위원", "note": "금리 발언 주의"})
+        speaker_key, spk = _speech_speaker_profile(title_en)
+        # 중립 발언자는 name이 비어 있어 "발언 직후"처럼 이름 없이 찍힌다
+        spk_label = f"{spk['name']} " if spk["name"] else ""
         if not is_passed:
-            return {"tag": f"🎙️ {spk['name']} 발언 예정", "tone": "flat", "sentence": f"{spk['stance']} · {spk['note']}"}
+            return {"tag": f"🎙️ {spk_label}발언 예정", "tone": "flat", "sentence": f"{spk['stance']} · {spk['note']}"}
 
         headline = fetch_speaker_headline(speaker_key, deadline=deadline) if speaker_key else None
         if headline:
@@ -2501,9 +2530,9 @@ def evaluate_econ_result(title_en, actual_str, forecast_str, previous_str, is_pa
         if market_reaction and market_reaction.get("detected"):
             mr = market_reaction
             tag = "🟢 시장 호재 반응" if mr["dir"] == "bull" else ("🔴 시장 악재 반응" if mr["dir"] == "bear" else "⚪ 시장 중립")
-            return {"tag": f"{tag} ({mr['diff_str']})", "tone": mr["dir"], "sentence": f"{spk['name']} 발언 직후 SPX {mr['diff_str']} 변동 감지"}
+            return {"tag": f"{tag} ({mr['diff_str']})", "tone": mr["dir"], "sentence": f"{spk_label}발언 직후 SPX {mr['diff_str']} 변동 감지"}
 
-        return {"tag": f"🎙️ {spk['name']} 발언 진행/종료", "tone": "flat", "sentence": f"{spk['stance']} · {spk['note']}"}
+        return {"tag": f"🎙️ {spk_label}발언 진행/종료", "tone": "flat", "sentence": f"{spk['stance']} · {spk['note']}"}
 
     act_num = _parse_val(actual_str)
     fc_num = _parse_val(forecast_str) if forecast_str else _parse_val(previous_str)
