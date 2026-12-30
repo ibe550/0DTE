@@ -41,13 +41,13 @@ function renderEconEvents(e) {
         if (errMsg) {
             titleEl.textContent = label ? `📅 ${label} 경제 캘린더 조회 실패` : '📅 경제 캘린더 조회 실패';
         } else if (!label) {
-            titleEl.textContent = '📅 중요 발표 & 연준 위원 발언 (ET)';
+            titleEl.textContent = '📅 중요 발표 & 주요 발언 (ET)';
         } else if (!items.length) {
             titleEl.textContent = `📅 ${label} 일정 없음`;
         } else if (e.is_tomorrow) {
-            titleEl.textContent = `📅 내일(${label}) 중요 발표 & 연준 위원 발언 (ET)`;
+            titleEl.textContent = `📅 내일(${label}) 중요 발표 & 주요 발언 (ET)`;
         } else {
-            titleEl.textContent = `📅 오늘(${label}) 중요 발표 & 연준 위원 발언 (ET)`;
+            titleEl.textContent = `📅 오늘(${label}) 중요 발표 & 주요 발언 (ET)`;
         }
     }
 
