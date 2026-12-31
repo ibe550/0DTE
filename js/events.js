@@ -13,9 +13,37 @@ function renderEconEvents(e) {
     if (card) card.classList.remove('hidden');
     setText('econ-source', (e && e.source) ? e.source : '공식 경제 캘린더 (ET 전용)');
 
-    // 실시간 속보 박스 숨김 처리
+    // FLASH 속보 렌더 (2026-12-31 복구: 백엔드가 flash_news를 보내는데
+    // 그리는 코드가 없어 박스가 항상 숨겨져 있었다. 매크로 속보(전날
+    // 저녁 관세 포고·군사 검토 등)는 백엔드가 18시간 창+신뢰 소스로
+    // 걸러 보내고, 여기서는 표시만 한다.)
     const flashBox = $('flash-news-box');
-    if (flashBox) flashBox.classList.add('hidden');
+    const flashList = $('flash-news-list');
+    const flashItems = (e && Array.isArray(e.flash_news)) ? e.flash_news : [];
+    if (flashBox && flashList) {
+        if (!flashItems.length) {
+            flashBox.classList.add('hidden');
+            flashList.innerHTML = '';
+        } else {
+            flashBox.classList.remove('hidden');
+            flashList.innerHTML = flashItems.map((fn) => {
+                const isMacro = fn && fn.kind === 'macro';
+                const toneCls = (fn && fn.tone === 'bull') ? 'text-emerald-300'
+                    : ((fn && fn.tone === 'bear') ? 'text-rose-300' : 'text-amber-200');
+                const boxCls = isMacro
+                    ? 'border border-rose-800/70 bg-rose-950/30 rounded px-1.5 py-1'
+                    : 'px-1.5 py-0.5';
+                return `<div class="${boxCls}">
+                    <div class="flex items-center justify-between gap-2 text-[10px] sm:text-[11px]">
+                        <span class="font-black ${toneCls}">${escapeHtml((fn && fn.tag) || '⚡ 속보')}</span>
+                        <span class="font-mono text-slate-400 shrink-0">${escapeHtml((fn && fn.time) || '')}</span>
+                    </div>
+                    <div class="text-[11px] sm:text-xs lg:text-sm text-slate-200 leading-snug break-words">${escapeHtml((fn && fn.title) || '')}</div>
+                    <div class="text-[10px] text-slate-500">${escapeHtml((fn && fn.source) || '')}</div>
+                </div>`;
+            }).join('');
+        }
+    }
 
     const items = (e && Array.isArray(e.items)) ? e.items : [];
     // 캘린더 조회 실패는 "일정 없음(무발표일)"과 다르다 — 실패를 우선 표시한다.
