@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v44"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v44 2026-12-31 (v44 v41~v43 교차 검증 4건 수정 — 신선한 야간 ES 호가를 낡은 10m 캔들 종가로 덮는 역전 제거(교체는 체결 시각 없음/stale일 때만, 캔들이 quote보다 최신일 때만), Flash 매크로가 general 쿼리로 들어오면 kind 불일치로 탈락하던 것 수정(매크로 수집에 general 항목 포함+쿼리 키워드 보강, default 단독 매칭에 문맥 요구, 미래 pubDate 5분 여유, 두 쿼리 병렬화), Yahoo 선물 previousClose 누락 시 차트 봉에서 직전 세션 정산 구간 종가로 기준가 폴백(정규장 ES는 캐시된 10m 캔들 peek, overnight 갭은 카드 기준가 재사용, 조기폐장일 정산 봉은 마감-10분); v43 Flash 속보 표시 복구+매크로 확장 — 백엔드가 flash_news를 보내는데 프론트에 그리는 코드가 없어 박스가 항상 숨겨져 있었고, 조회 쿼리(S&P500/Fed/유가 AND stocks/economy/rates)+when:2h라 전날 저녁 구리 관세 포고·이란 재공습 검토 같은 매크로 뉴스가 안 걸리고 아침이면 만료됨(James 지적): 강한 매크로 키워드(관세 포고·군사 공격/공습 검토·제재·셧다운·연준 긴급)는 신뢰 소스 조건+18시간 창으로 수집해 다음 날 장중까지 표시, 일반 속보는 2시간 창 유지, 발행 시각 라벨·사건 단위 중복 제거·총 4건 상한, events.js에 flash 렌더 추가; 텔레그램 발송은 하지 않음 — 가격 급변은 shock 알람이 잡고 헤드라인만으로 보내면 오탐 재발; v42 v42 ES 등락 기준가 수정 — 12/31 04:35 ES 7,358에 -97(-1.30%)로 기준가가 약 7,455(이틀 전 세션 수준)에 고정돼 야간 하락이 과장됨(James 지적): Yahoo chartPreviousClose는 차트 구간(range=1d) 시작 직전 종가라 야간 조회에서 그저께 정산가가 될 수 있는데 previousClose(직전 세션)보다 우선 쓰고 있었음 — 선물 경로는 previousClose만 사용, ES는 18:00 ET 세션 경계 직전 정산 구간(15:50 봉) 종가를 캔들에서 직접 구해 기준가로 우선 사용, 기준가를 못 구하면 Schwab closePrice/netChange를 남기지 않고 등락 N/A; v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v46"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v46 2026-12-31 (v46 v45 교차 검증 2건 수정 — 관세 정규식 소재+refining/imports 패턴에 정책 문맥(protecting/proclamation/Trump/White House/President) 요구해 일반 무역 통계 기사 매크로 오분류 차단(팩트시트 제목은 유지), Flash 4개 쿼리에 공유 데드라인 4.5초 적용해 풀 경합 시 순차 대기로 get_market_data 예산 초과 방지(동기 폴백도 잔여 시간 내), TradingView는 애그리게이터라 신뢰 소스에서 제외(Hindu 유지); v45 Flash 구리 관세 속보 누락 수정 — 12/31 14:03 매크로 속보에 이란 기사만 뜨고 12/30 21:42 구리 관세 포고(Reuters 등 신뢰 소스, 18시간 창 안)가 안 뜸(James 지적): macro_q 하나에 tariff/sanctions/invasion/proclamation 등 넓은 OR를 몰아넣어 Google News 결과 상한·관련도 정렬에서 16시간 전 포고 기사가 최신 잡기사에 묻히는 구조였고, _take가 목록 순서대로 3건만 집어 우선순위가 없었음 — 매크로 쿼리를 관세(Trump/구리/철강/칩 등 문맥 AND)·군사·제재/셧다운 3개로 쪼개 병렬 조회하고, 후보를 사건 우선순위(포고·서명·부과·공격 등 실행 동사 먼저, 그 안에서 최신순)로 정렬해 dedup·카테고리당 최대 2건으로 뽑도록 _flash_pick으로 분리, 신뢰 소스에 TradingView/Hindu 추가, 백악관 팩트시트형 제목(구리 정제 산업 보호)도 관세로 분류; v44 v44 v41~v43 교차 검증 4건 수정 — 신선한 야간 ES 호가를 낡은 10m 캔들 종가로 덮는 역전 제거(교체는 체결 시각 없음/stale일 때만, 캔들이 quote보다 최신일 때만), Flash 매크로가 general 쿼리로 들어오면 kind 불일치로 탈락하던 것 수정(매크로 수집에 general 항목 포함+쿼리 키워드 보강, default 단독 매칭에 문맥 요구, 미래 pubDate 5분 여유, 두 쿼리 병렬화), Yahoo 선물 previousClose 누락 시 차트 봉에서 직전 세션 정산 구간 종가로 기준가 폴백(정규장 ES는 캐시된 10m 캔들 peek, overnight 갭은 카드 기준가 재사용, 조기폐장일 정산 봉은 마감-10분); v43 Flash 속보 표시 복구+매크로 확장 — 백엔드가 flash_news를 보내는데 프론트에 그리는 코드가 없어 박스가 항상 숨겨져 있었고, 조회 쿼리(S&P500/Fed/유가 AND stocks/economy/rates)+when:2h라 전날 저녁 구리 관세 포고·이란 재공습 검토 같은 매크로 뉴스가 안 걸리고 아침이면 만료됨(James 지적): 강한 매크로 키워드(관세 포고·군사 공격/공습 검토·제재·셧다운·연준 긴급)는 신뢰 소스 조건+18시간 창으로 수집해 다음 날 장중까지 표시, 일반 속보는 2시간 창 유지, 발행 시각 라벨·사건 단위 중복 제거·총 4건 상한, events.js에 flash 렌더 추가; 텔레그램 발송은 하지 않음 — 가격 급변은 shock 알람이 잡고 헤드라인만으로 보내면 오탐 재발; v42 v42 ES 등락 기준가 수정 — 12/31 04:35 ES 7,358에 -97(-1.30%)로 기준가가 약 7,455(이틀 전 세션 수준)에 고정돼 야간 하락이 과장됨(James 지적): Yahoo chartPreviousClose는 차트 구간(range=1d) 시작 직전 종가라 야간 조회에서 그저께 정산가가 될 수 있는데 previousClose(직전 세션)보다 우선 쓰고 있었음 — 선물 경로는 previousClose만 사용, ES는 18:00 ET 세션 경계 직전 정산 구간(15:50 봉) 종가를 캔들에서 직접 구해 기준가로 우선 사용, 기준가를 못 구하면 Schwab closePrice/netChange를 남기지 않고 등락 N/A; v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -2625,6 +2625,21 @@ _FLASH_MACRO_PATTERNS = [
      r"\brate (?:cut|hike) (?:announced|decision)\b", "연준 긴급", "pending"),
     (r"\bproclamation\b.*\b(?:tariff|dut|import|copper|steel|chip)",
      "관세", "bear"),
+    # 백악관 팩트시트형 제목은 tariff 단어가 없다 ("Protecting the
+    # American Copper Refining Industry", "Adjust Imports of Copper").
+    # 단, 소재+refining/imports만으로는 "China semiconductor imports
+    # surge", "U.S. steel imports fall" 같은 일반 무역 통계까지 매크로
+    # 관세로 오분류되므로, 정책 문맥(protecting/proclamation/Trump/
+    # White House/President)이 함께 있을 때만 잡는다. tariffs/duty는
+    # 첫 패턴이 이미 잡으므로 여기서 반복하지 않는다.
+    (r"\badjust imports of\b|"
+     r"\b(?:protecting|proclamation|trump|white house|president)\b[^.]{0,80}"
+     r"\b(?:copper|steel|aluminum|semiconductor|chip)\b[^.]{0,60}"
+     r"\b(?:refining|imports?|industry)\b|"
+     r"\b(?:copper|steel|aluminum|semiconductor|chip)\b[^.]{0,60}"
+     r"\b(?:refining|imports?)\b[^.]{0,60}"
+     r"\b(?:protecting|proclamation|trump|white house)\b",
+     "관세", "bear"),
 ]
 _FLASH_MACRO_RES = [(re_lib.compile(p, re_lib.I), label, tone)
                     for p, label, tone in _FLASH_MACRO_PATTERNS]
@@ -2638,6 +2653,10 @@ _FLASH_TRUSTED_SOURCES = (
     "the new york times", "washington post", "politico",
     "al jazeera", "bbc", "guardian", "fox news", "fox business",
     "yahoo finance", "investing.com", "seeking alpha",
+    # TradingView는 자체 보도보다 외부 피드 재배포 애그리게이터라
+    # 신뢰 소스에서 제외한다 (원 저자를 알 수 없어 필터가 느슨해짐).
+    # Hindu/BusinessLine은 실제 신문이라 유지.
+    "hindu", "businessline",
 )
 _FLASH_EXCLUDE_WORDS = [
     "shooting", "shooter", "gunman", "police", "murder", "arrested",
@@ -2692,11 +2711,76 @@ def _flash_time_label(pub_ts, now_ts):
     return f"{age_min // 60}시간 {age_min % 60}분 전 · {when}"
 
 
+
+_FLASH_ACTION_RE = re_lib.compile(
+    r"\b(?:proclamation|signs?|signed|imposes?|imposed|orders?|ordered|"
+    r"announces?|announced|attack|strikes?|invasion|shutdown|emergency|"
+    r"weighs?|considers?)\b", re_lib.I)
+
+
+def _flash_pick(macro_items, general_items, now_ts):
+    """후보에서 표시할 속보 선택. 반환 [(kind,title,source,label,tone,pub_ts)].
+
+    매크로는 목록 순서가 아니라 사건 우선순위로 뽑는다 — 포고·서명·
+    부과·공격처럼 실행이 확정된 헤드라인이, 그보다 최신인 해설·전망
+    기사에 밀려 3건 상한 밖으로 떨어지면 안 된다 (구리 관세 포고가
+    16시간 전 기사라 최신 잡기사에 묻혔던 문제). 같은 우선순위 안에서는
+    최신순, 카테고리당 최대 2건으로 한 사건이 화면을 독점하지 않게 한다.
+    """
+    picked, seen = [], set()
+
+    def _dup(title):
+        words = set(_flash_dedup_key(title).split())
+        if any(len(words & prev) >= 3
+               and len(words & prev) / max(1, len(words | prev)) >= 0.25
+               for prev in seen):
+            return True
+        seen.add(frozenset(words))
+        return False
+
+    cands = []
+    for title, source, pub_ts in macro_items + general_items:
+        if not title or pub_ts is None:
+            continue  # 매크로는 18시간 창 검증 필수라 시각 없으면 제외
+        if not (-300 <= now_ts - pub_ts <= 18 * 3600):
+            continue
+        kind, label, tone = _flash_classify(title, source)
+        if kind != "macro":
+            continue
+        prio = 0 if _FLASH_ACTION_RE.search(title) else 1
+        cands.append((prio, -pub_ts, title, source, label, tone, pub_ts))
+    cands.sort(key=lambda c: (c[0], c[1]))
+    # 1차: 카테고리당 최대 2건. 2차: 자리가 남으면 상한 무시하고 채움.
+    for cap in (2, 99):
+        for _prio, _neg, title, source, label, tone, pub_ts in cands:
+            if len(picked) >= 3:
+                break
+            if sum(1 for p in picked if p[3] == label) >= cap:
+                continue
+            if any(p[1] == title for p in picked) or _dup(title):
+                continue
+            picked.append(("macro", title, source, label, tone, pub_ts))
+    gen = 0
+    for title, source, pub_ts in general_items:
+        if gen >= 2:
+            break
+        if not title:
+            continue
+        if pub_ts is not None and not (-300 <= now_ts - pub_ts <= 3 * 3600):
+            continue
+        kind, label, tone = _flash_classify(title, source)
+        if kind != "general" or _dup(title):
+            continue
+        picked.append((kind, title, source, label, tone, pub_ts))
+        gen += 1
+    return picked
+
+
 def fetch_flash_market_news():
-    def _fetch_query(query):
+    def _fetch_query(query, timeout=4.0):
         url = ("https://news.google.com/rss/search?q=" + query +
                "&hl=en-US&gl=US&ceid=US:en")
-        r = _http().get(url, headers=HEADERS, timeout=4.0)
+        r = _http().get(url, headers=HEADERS, timeout=max(0.5, timeout))
         if r.status_code != 200:
             return []
         root = ET_xml.fromstring(r.text)
@@ -2723,65 +2807,50 @@ def fetch_flash_market_news():
             # 일반: 기존 2시간 창 유지 (잡뉴스 만료).
             # macro_q 키워드는 _FLASH_MACRO_PATTERNS와 맞춘다 — 패턴에만
             # 있고 쿼리에 없으면 그 사건은 수집 자체가 안 된다.
-            macro_q = ("(tariff+OR+%22trade+war%22+OR+sanctions+OR+"
-                       "%22military+strikes%22+OR+%22air+strikes%22+OR+invasion+OR+"
-                       "%22strait+of+hormuz%22+OR+%22government+shutdown%22+OR+"
-                       "%22debt+ceiling%22+OR+proclamation+OR+%22export+controls%22+OR+"
-                       "%22emergency+rate+cut%22+OR+%22emergency+rate+hike%22)+when:18h")
+            # 매크로 쿼리를 하나로 몰면 Google News 결과 상한·관련도
+            # 정렬에서 전날 저녁 포고 기사가 최신 잡기사에 묻힌다
+            # (구리 관세 누락). 주제별로 쪼개 각각의 결과 창을 확보하고
+            # 관세는 문맥어(Trump/구리/철강/칩/수입)를 AND로 붙인다.
+            tariff_q = ("((tariff+OR+%22import+duty%22+OR+proclamation)+AND+"
+                        "(Trump+OR+copper+OR+steel+OR+aluminum+OR+semiconductor+OR+"
+                        "chip+OR+imports+OR+Mexico+OR+Canada+OR+China))+when:18h")
+            military_q = ("(%22military+strikes%22+OR+%22air+strikes%22+OR+"
+                          "%22attack+on+Iran%22+OR+invasion+OR+"
+                          "%22strait+of+hormuz%22+OR+blockade+OR+"
+                          "%22trade+war%22)+when:18h")
+            macro2_q = ("(sanctions+OR+%22export+controls%22+OR+"
+                        "%22government+shutdown%22+OR+%22debt+ceiling%22+OR+"
+                        "%22emergency+rate+cut%22+OR+"
+                        "%22emergency+rate+hike%22)+when:18h")
             general_q = ("(S%26P500+OR+Stock+market+OR+Federal+Reserve+OR+"
                          "Crude+Oil)+AND+(stocks+OR+economy+OR+rates)+when:2h")
-            # 두 쿼리 병렬 실행 — 직렬이면 Google News가 느릴 때
-            # 4+4=8초로 요청 예산(8.5초)을 거의 다 먹는다.
-            _qfuts = [_ext_submit(_fetch_query, q)
-                      for q in (macro_q, general_q)]
+            # 쿼리 병렬 실행 — 직렬이면 Google News가 느릴 때
+            # 요청 예산(8.5초)을 다 먹는다. 4개 쿼리 전체에 공유
+            # 데드라인을 둔다: 각 Future에 고정 4.5초를 주면 풀 경합·
+            # 포화 시 순차 대기로 예산을 넘길 수 있다. 데드라인을 넘긴
+            # 쿼리는 버리고(백그라운드 작업은 끝나면 세마포어 반환),
+            # 동기 폴백도 잔여 시간이 있을 때만 그 시간 안에서 돈다.
+            _queries = (tariff_q, military_q, macro2_q, general_q)
+            _q_deadline = time.time() + 4.5
+            _qfuts = [_ext_submit(_fetch_query, q) for q in _queries]
             macro_items, general_items = [], []
-            for _f, _q, bucket in zip(_qfuts, (macro_q, general_q),
-                                      (macro_items, general_items)):
+            for _f, _q, bucket in zip(_qfuts, _queries,
+                                      (macro_items, macro_items,
+                                       macro_items, general_items)):
+                _remain = _q_deadline - time.time()
+                if _remain <= 0:
+                    logger.warning("flash news query deadline exceeded - skipping")
+                    continue
                 try:
                     if _f is not None:
-                        bucket.extend(_f.result(timeout=4.5) or [])
-                    else:
-                        # 풀 포화로 제출 실패 시 동기 조회로 폴백
-                        bucket.extend(_fetch_query(_q))
+                        bucket.extend(_f.result(timeout=_remain) or [])
+                    elif _remain > 0.5:
+                        # 풀 포화로 제출 실패 시 동기 조회로 폴백 (잔여 내)
+                        bucket.extend(_fetch_query(_q, timeout=min(4.0, _remain)))
                 except Exception:
                     logger.exception("flash news query failed")
 
-            picked, seen = [], set()  # seen: 채택된 헤드라인 단어 집합
-
-            def _take(items, want_kind, max_age_h, limit):
-                for title, source, pub_ts in items:
-                    if len([p for p in picked if p[0] == want_kind]) >= limit:
-                        break
-                    if not title:
-                        continue
-                    # 발행 시각을 모르면 신선도를 확인할 수 없어 제외.
-                    # 단 일반 속보는 기존 동작(표시) 유지를 위해 허용하되
-                    # 매크로는 18시간 창 검증이 필수라 시각 없으면 제외.
-                    if pub_ts is None:
-                        if want_kind == "macro":
-                            continue
-                    # 언론사 pubDate가 서버 시계보다 몇 초 앞서는
-                    # 경우가 있어 미래 방향 5분 여유를 둔다 — 여유가
-                    # 없으면 가장 최신 속보가 탈락한다.
-                    elif not (-300 <= now_ts - pub_ts <= max_age_h * 3600):
-                        continue
-                    kind, label, tone = _flash_classify(title, source)
-                    if kind != want_kind:
-                        continue
-                    key = _flash_dedup_key(title)
-                    words = set(key.split())
-                    if any(len(words & prev) >= 3
-                           and len(words & prev) / max(1, len(words | prev)) >= 0.25
-                           for prev in seen):
-                        continue
-                    seen.add(frozenset(words))
-                    picked.append((kind, title, source, label, tone, pub_ts))
-
-            # 매크로는 general 쿼리로 들어온 것도 함께 본다 — 연준
-            # 긴급처럼 general 쿼리가 먼저 잡는 매크로가 kind 불일치로
-            # 탈락하던 문제. 중복은 seen 집합이 제거한다.
-            _take(macro_items + general_items, "macro", 18, 3)
-            _take(general_items, "general", 3, 2)
+            picked = _flash_pick(macro_items, general_items, now_ts)
             # 매크로 먼저, 그 안에서 최신순. 총 4건 상한.
             picked.sort(key=lambda p: (0 if p[0] == "macro" else 1,
                                        -(p[5] or 0)))
