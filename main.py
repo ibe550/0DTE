@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v46"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v46 2026-12-31 (v46 v45 교차 검증 2건 수정 — 관세 정규식 소재+refining/imports 패턴에 정책 문맥(protecting/proclamation/Trump/White House/President) 요구해 일반 무역 통계 기사 매크로 오분류 차단(팩트시트 제목은 유지), Flash 4개 쿼리에 공유 데드라인 4.5초 적용해 풀 경합 시 순차 대기로 get_market_data 예산 초과 방지(동기 폴백도 잔여 시간 내), TradingView는 애그리게이터라 신뢰 소스에서 제외(Hindu 유지); v45 Flash 구리 관세 속보 누락 수정 — 12/31 14:03 매크로 속보에 이란 기사만 뜨고 12/30 21:42 구리 관세 포고(Reuters 등 신뢰 소스, 18시간 창 안)가 안 뜸(James 지적): macro_q 하나에 tariff/sanctions/invasion/proclamation 등 넓은 OR를 몰아넣어 Google News 결과 상한·관련도 정렬에서 16시간 전 포고 기사가 최신 잡기사에 묻히는 구조였고, _take가 목록 순서대로 3건만 집어 우선순위가 없었음 — 매크로 쿼리를 관세(Trump/구리/철강/칩 등 문맥 AND)·군사·제재/셧다운 3개로 쪼개 병렬 조회하고, 후보를 사건 우선순위(포고·서명·부과·공격 등 실행 동사 먼저, 그 안에서 최신순)로 정렬해 dedup·카테고리당 최대 2건으로 뽑도록 _flash_pick으로 분리, 신뢰 소스에 TradingView/Hindu 추가, 백악관 팩트시트형 제목(구리 정제 산업 보호)도 관세로 분류; v44 v44 v41~v43 교차 검증 4건 수정 — 신선한 야간 ES 호가를 낡은 10m 캔들 종가로 덮는 역전 제거(교체는 체결 시각 없음/stale일 때만, 캔들이 quote보다 최신일 때만), Flash 매크로가 general 쿼리로 들어오면 kind 불일치로 탈락하던 것 수정(매크로 수집에 general 항목 포함+쿼리 키워드 보강, default 단독 매칭에 문맥 요구, 미래 pubDate 5분 여유, 두 쿼리 병렬화), Yahoo 선물 previousClose 누락 시 차트 봉에서 직전 세션 정산 구간 종가로 기준가 폴백(정규장 ES는 캐시된 10m 캔들 peek, overnight 갭은 카드 기준가 재사용, 조기폐장일 정산 봉은 마감-10분); v43 Flash 속보 표시 복구+매크로 확장 — 백엔드가 flash_news를 보내는데 프론트에 그리는 코드가 없어 박스가 항상 숨겨져 있었고, 조회 쿼리(S&P500/Fed/유가 AND stocks/economy/rates)+when:2h라 전날 저녁 구리 관세 포고·이란 재공습 검토 같은 매크로 뉴스가 안 걸리고 아침이면 만료됨(James 지적): 강한 매크로 키워드(관세 포고·군사 공격/공습 검토·제재·셧다운·연준 긴급)는 신뢰 소스 조건+18시간 창으로 수집해 다음 날 장중까지 표시, 일반 속보는 2시간 창 유지, 발행 시각 라벨·사건 단위 중복 제거·총 4건 상한, events.js에 flash 렌더 추가; 텔레그램 발송은 하지 않음 — 가격 급변은 shock 알람이 잡고 헤드라인만으로 보내면 오탐 재발; v42 v42 ES 등락 기준가 수정 — 12/31 04:35 ES 7,358에 -97(-1.30%)로 기준가가 약 7,455(이틀 전 세션 수준)에 고정돼 야간 하락이 과장됨(James 지적): Yahoo chartPreviousClose는 차트 구간(range=1d) 시작 직전 종가라 야간 조회에서 그저께 정산가가 될 수 있는데 previousClose(직전 세션)보다 우선 쓰고 있었음 — 선물 경로는 previousClose만 사용, ES는 18:00 ET 세션 경계 직전 정산 구간(15:50 봉) 종가를 캔들에서 직접 구해 기준가로 우선 사용, 기준가를 못 구하면 Schwab closePrice/netChange를 남기지 않고 등락 N/A; v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v47"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v47 2026-12-31 (v47 매크로 긴급 속보 텔레그램 발송 추가 — James 승인("밤에도 괜찮으니까 텔레그램으로 오게 해주세요"): 표시(18시간 창)보다 엄격하게 발행 2시간 안+실행 동사 헤드라인만, 시장 반응 해설 기사(prospect of/유가·지수 급등락 문구)는 표시만, 사건 단위(핵심 개체 조합) KV 선점 48시간으로 매체별 재탕 포함 한 번만, 마감 후 차단(_tg_send)의 유일한 예외로 allow_after_hours 도입, 발송 경로는 check-shock(RTH 게이트 앞 밤·주말 경로+장중 뉴스 단계 맨 앞)가 주 경로이고 market-data 폴링이 보조(중복은 선점이 차단); 단 크론 스케줄 자체는 코드로 못 바꿔 cron-job.org에서 밤/주말 시간대 확장이 필요함; v46 v45 교차 검증 2건 수정 — 관세 정규식 소재+refining/imports 패턴에 정책 문맥(protecting/proclamation/Trump/White House/President) 요구해 일반 무역 통계 기사 매크로 오분류 차단(팩트시트 제목은 유지), Flash 4개 쿼리에 공유 데드라인 4.5초 적용해 풀 경합 시 순차 대기로 get_market_data 예산 초과 방지(동기 폴백도 잔여 시간 내), TradingView는 애그리게이터라 신뢰 소스에서 제외(Hindu 유지); v45 Flash 구리 관세 속보 누락 수정 — 12/31 14:03 매크로 속보에 이란 기사만 뜨고 12/30 21:42 구리 관세 포고(Reuters 등 신뢰 소스, 18시간 창 안)가 안 뜸(James 지적): macro_q 하나에 tariff/sanctions/invasion/proclamation 등 넓은 OR를 몰아넣어 Google News 결과 상한·관련도 정렬에서 16시간 전 포고 기사가 최신 잡기사에 묻히는 구조였고, _take가 목록 순서대로 3건만 집어 우선순위가 없었음 — 매크로 쿼리를 관세(Trump/구리/철강/칩 등 문맥 AND)·군사·제재/셧다운 3개로 쪼개 병렬 조회하고, 후보를 사건 우선순위(포고·서명·부과·공격 등 실행 동사 먼저, 그 안에서 최신순)로 정렬해 dedup·카테고리당 최대 2건으로 뽑도록 _flash_pick으로 분리, 신뢰 소스에 TradingView/Hindu 추가, 백악관 팩트시트형 제목(구리 정제 산업 보호)도 관세로 분류; v44 v44 v41~v43 교차 검증 4건 수정 — 신선한 야간 ES 호가를 낡은 10m 캔들 종가로 덮는 역전 제거(교체는 체결 시각 없음/stale일 때만, 캔들이 quote보다 최신일 때만), Flash 매크로가 general 쿼리로 들어오면 kind 불일치로 탈락하던 것 수정(매크로 수집에 general 항목 포함+쿼리 키워드 보강, default 단독 매칭에 문맥 요구, 미래 pubDate 5분 여유, 두 쿼리 병렬화), Yahoo 선물 previousClose 누락 시 차트 봉에서 직전 세션 정산 구간 종가로 기준가 폴백(정규장 ES는 캐시된 10m 캔들 peek, overnight 갭은 카드 기준가 재사용, 조기폐장일 정산 봉은 마감-10분); v43 Flash 속보 표시 복구+매크로 확장 — 백엔드가 flash_news를 보내는데 프론트에 그리는 코드가 없어 박스가 항상 숨겨져 있었고, 조회 쿼리(S&P500/Fed/유가 AND stocks/economy/rates)+when:2h라 전날 저녁 구리 관세 포고·이란 재공습 검토 같은 매크로 뉴스가 안 걸리고 아침이면 만료됨(James 지적): 강한 매크로 키워드(관세 포고·군사 공격/공습 검토·제재·셧다운·연준 긴급)는 신뢰 소스 조건+18시간 창으로 수집해 다음 날 장중까지 표시, 일반 속보는 2시간 창 유지, 발행 시각 라벨·사건 단위 중복 제거·총 4건 상한, events.js에 flash 렌더 추가; 텔레그램 발송은 하지 않음 — 가격 급변은 shock 알람이 잡고 헤드라인만으로 보내면 오탐 재발; v42 v42 ES 등락 기준가 수정 — 12/31 04:35 ES 7,358에 -97(-1.30%)로 기준가가 약 7,455(이틀 전 세션 수준)에 고정돼 야간 하락이 과장됨(James 지적): Yahoo chartPreviousClose는 차트 구간(range=1d) 시작 직전 종가라 야간 조회에서 그저께 정산가가 될 수 있는데 previousClose(직전 세션)보다 우선 쓰고 있었음 — 선물 경로는 previousClose만 사용, ES는 18:00 ET 세션 경계 직전 정산 구간(15:50 봉) 종가를 캔들에서 직접 구해 기준가로 우선 사용, 기준가를 못 구하면 Schwab closePrice/netChange를 남기지 않고 등락 N/A; v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -961,11 +961,14 @@ def _tg_precheck_timeout(deadline, cap=4.0):
     return max(0.2, min(cap, deadline - time.time() - _TG_MIN_BUDGET_SEC))
 
 
-def _tg_send(token, chat_ids, msg, timeout=4, deadline=None):
+def _tg_send(token, chat_ids, msg, timeout=4, deadline=None,
+             allow_after_hours=False):
     """HTML 발송. 반환: [{chat_id, ok, error?}] — error에는 예외 타입명만
     담아 봇 토큰이 응답에 새지 않게 한다 (감사 S5).
-    정규장 마감(16:00, 조기폐장일 13:00) ET 이후에는 어떤 알람도
-    보내지 않는다 (2026-12-22 James 지시).
+    정규장 마감(16:00, 조기폐장일 13:00) ET 이후에는 알람을 보내지
+    않는다 (2026-12-22 James 지시). 예외는 매크로 긴급 속보뿐이다
+    (2026-12-31 James: "이런 긴급뉴스는 밤에도 괜찮으니까 텔레그램으로
+    오게 해주세요") — allow_after_hours=True인 호출만 마감 후에도 간다.
     평문 재시도는 HTML 파싱 거부(4xx)일 때만 — 타임아웃/연결 오류는 이미
     배달됐을 수 있어 재시도하면 중복 발송이 된다 (감사 사소 4).
     전체 데드라인은 기본 8초, 호출부가 더 긴 timeout을 주면 그만큼
@@ -973,7 +976,7 @@ def _tg_send(token, chat_ids, msg, timeout=4, deadline=None):
     deadline(절대 시각)을 주면 그 안에서 끝낸다 — market-data 동기
     발송이 응답 예산을 넘겨 함수 강제 종료로 선점만 남는 일 방지."""
     chat_ids = list(dict.fromkeys(chat_ids))
-    if _tg_after_close(datetime.now(ET)):
+    if not allow_after_hours and _tg_after_close(datetime.now(ET)):
         return [{"chat_id": cid, "ok": False, "error": "after_hours"} for cid in chat_ids]
     plain = html_lib.unescape(re_lib.sub(r"</?pre>", "", msg))
     _deadline = time.time() + max(8.0, float(timeout or 0))
@@ -1008,7 +1011,8 @@ def _tg_send(token, chat_ids, msg, timeout=4, deadline=None):
     return results
 
 
-def _tg_claim_send(claim_key, claim_ttl, msg, mem_guard, mem_key, deadline=None):
+def _tg_claim_send(claim_key, claim_ttl, msg, mem_guard, mem_key, deadline=None,
+                   allow_after_hours=False):
     """원자 선점 후 발송하는 공통 경로 (감사 C2/A1/A3).
     - 환경변수 확인을 선점보다 먼저 한다 (설정 누락이 래치를 오염시키지 않음).
     - KV 선점(SET NX)으로 인스턴스 간 중복을 막는다. KV 오류 시에는
@@ -1046,7 +1050,8 @@ def _tg_claim_send(claim_key, claim_ttl, msg, mem_guard, mem_key, deadline=None)
         logger.warning("kv claim unavailable, memory guard only: %s", claim_key)
     # 발송 실패 시 선점 해제에 쓸 여유를 남긴다
     _send_deadline = deadline - 0.8 if deadline is not None else None
-    results = _tg_send(token, chat_ids, msg, deadline=_send_deadline)
+    results = _tg_send(token, chat_ids, msg, deadline=_send_deadline,
+                       allow_after_hours=allow_after_hours)
     oks = [r["ok"] for r in results]
     if not any(oks):
         # 전부 실패: 선점 해제 후 재시도 가능하게 (after_hours는 재시도 무의미하나
@@ -2599,10 +2604,11 @@ def get_all_quotes(token):
 #     관세·군사 헤드라인이 애초에 안 걸렸다.
 #  3) when:2h라 전날 저녁 뉴스는 아침이면 만료됐다.
 # 그래서 강한 매크로 키워드는 18시간 창 + 신뢰 소스 조건으로 따로
-# 수집하고, 일반 시장 속보는 기존 2시간 창을 유지한다. 화면 표시
-# 전용이며 텔레그램으로는 보내지 않는다 — 가격 급변은 shock 알람이
-# 이미 잡고, 헤드라인만으로 알람을 보내면 v37에서 고친 오탐이
-# 매크로 쪽에서 재발한다 (James 선호: 확실한 한 번).
+# 수집하고, 일반 시장 속보는 기존 2시간 창을 유지한다. v47부터
+# 매크로 속보는 텔레그램으로도 보낸다 (2026-12-31 James: 밤에도
+# 괜찮으니 보내달라) — 단 표시보다 엄격하게, 신선한(발행 2시간 안)
+# 실행 동사 헤드라인만, 사건 단위 KV 선점으로 한 번만 보낸다.
+# 오래된 재탕·시장 반응 해설 기사는 표시만 한다.
 _FLASH_MACRO_PATTERNS = [
     # (정규식, 카테고리 라벨, tone) — 강한 키워드만. 약한 단어는
     # 일반 속보 경로로만 들어온다.
@@ -2870,6 +2876,10 @@ def fetch_flash_market_news():
                     "tag": tag,
                     "tone": tone,
                     "kind": kind,
+                    # 텔레그램 발송 판정용 (프론트는 무시) — 카테고리와
+                    # 발행 시각이 없으면 신선도·중복 판정을 할 수 없다.
+                    "label": label,
+                    "pub_ts": pub_ts,
                     "time": _flash_time_label(pub_ts, now_ts),
                 })
             return news_items
@@ -2878,6 +2888,116 @@ def fetch_flash_market_news():
             return []
 
     return cached("flash_market_news", 180, _fetch) or []
+
+
+# ── 매크로 긴급 속보 텔레그램 (v47, 2026-12-31 James 승인) ──
+# 표시(18시간 창)보다 엄격하다: 발행 2시간 안 + 실행 동사 헤드라인만
+# 보낸다. 전날 저녁 포고를 다음 날 아침에 처음 발견해도 텔레그램으로는
+# 안 간다 (표시만) — 밤에 깨우는 알람은 신선할 때만 의미가 있다.
+# 중복은 사건 단위 KV 선점(48시간)으로 막는다: 같은 사건의 다른
+# 매체 헤드라인은 핵심 개체(구리/이란/트럼프 등) 조합이 같아 같은
+# 키로 떨어진다. 개체가 안 잡히면 제목 단어 해시로 떨어진다.
+_FLASH_TG_MAX_AGE_SEC = 2 * 3600
+_FLASH_TG_CLAIM_TTL = 48 * 3600
+_FLASH_TG_MAX_PER_CYCLE = 2
+_LAST_MACRO_FLASH_TG = {}  # 사건 키 -> 발송 시각 (메모리 가드)
+# 실행 동사 — _FLASH_ACTION_RE(표시 우선순위용)보다 넓게, 단 해설·전망
+# 기사가 통과하지 않을 만큼만. sanctions/tariff 명사 단독은 안 넣는다
+# ("US sanctions on Iran" 같은 명사형은 놓칠 수 있으나 오탐 방지 우선).
+_FLASH_TG_ACTION_RE = re_lib.compile(
+    r"\b(?:proclamation|signs?|signed|imposes?|imposed|orders?|ordered|"
+    r"announces?|announced|attack(?:s|ed|ing)?|strikes?|struck|invasion|"
+    r"invades?|invaded|shutdown|emergency|weighs?|considers?|considering|"
+    r"launches?|launched|fires?|fired|hits?|targets?|threatens?|"
+    r"threatened|warns?|warned|vows?|pledges?|begins?|starts?|"
+    r"takes effect|effective|agrees?|ceasefire|blockade|embargo|"
+    r"cuts?|hikes?|raises?|lowers?)\b", re_lib.I)
+# 시장 반응 해설 기사는 사건 자체가 아니다 — 원 사건 헤드라인이 따로
+# 오므로 텔레그램에서는 제외한다 ("Oil, Treasury Yields Jump on
+# Prospect of Attack on Iran"류). 표시는 그대로 둔다.
+_FLASH_TG_EXCLUDE_RE = re_lib.compile(
+    r"\bprospect of\b|"
+    r"\b(?:stocks?|shares?|oil|crude|treasury yields?|yields?|dollar|"
+    r"gold|futures|markets?|s&p|nasdaq|dow)\b[^.]{0,50}"
+    r"\b(?:jump|jumps|jumped|fall|falls|fell|slump|slumps|soar|soars|"
+    r"surge|surges|surged|drop|drops|dropped|rise|rises|rose|slide|"
+    r"slides|tumble|tumbles|rally|rallies|plunge|plunges)\b", re_lib.I)
+# 사건을 특정하는 개체만 — trump/tariff/sanctions 같은 일반어는 매체
+# 제목마다 있고 없고가 갈려 키를 쪼갠다 ("import duty" vs "tariff").
+# chip은 semiconductor로 정규화한다.
+_FLASH_EVENT_ENTITIES = (
+    "copper", "steel", "aluminum", "semiconductor", "iran", "israel",
+    "russia", "ukraine", "china", "taiwan", "north korea", "venezuela",
+    "cuba", "hormuz", "mexico", "canada", "shutdown", "debt ceiling",
+    "blockade", "invasion",
+)
+
+
+def _flash_event_key(title, label):
+    """사건 단위 중복 키. 핵심 개체 조합이 같으면 같은 사건으로 본다 —
+    매체마다 제목이 달라도 구리 관세 포고는 개체가 구리로 겹친다.
+    개체가 안 잡히면(연준 긴급 등) 제목 단어 해시로 떨어진다."""
+    t_lower = (title or "").lower().replace(" chips ", " semiconductor ")
+    t_lower = re_lib.sub(r"\bchips?\b", "semiconductor", t_lower)
+    found = sorted({e for e in _FLASH_EVENT_ENTITIES
+                    if re_lib.search(r"\b" + re_lib.escape(e) + r"\b", t_lower)})
+    if found:
+        basis = label + "|" + "+".join(found)
+    else:
+        basis = label + "|" + _flash_dedup_key(title)
+    return hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def _check_macro_flash_telegram(deadline=None, items=None, now_ts=None):
+    """신선한 매크로 속보를 텔레그램으로 한 번씩 보낸다. 밤·주말·휴장
+    포함 (마감 후 차단의 유일한 예외). 발송 경로는 check-shock 크론이
+    주 경로이고, market-data 폴링이 보조로 같은 함수를 부른다 — 중복은
+    KV 선점이 막으므로 어느 경로가 먼저 잡아도 한 번만 간다.
+    반환: 발송 시도 결과 목록 (없으면 빈 목록)."""
+    if now_ts is None:
+        now_ts = time.time()
+    if items is None:
+        items = fetch_flash_market_news()
+    sent = []
+    for it in items or []:
+        if len(sent) >= _FLASH_TG_MAX_PER_CYCLE:
+            break
+        if it.get("kind") != "macro":
+            continue
+        pub_ts = it.get("pub_ts")
+        title = it.get("title") or ""
+        if not title or not pub_ts:
+            continue
+        # 신선도: 미래 방향 5분 여유(시계 오차), 발행 2시간 초과는 표시만
+        if not (-300 <= now_ts - pub_ts <= _FLASH_TG_MAX_AGE_SEC):
+            continue
+        if _FLASH_TG_EXCLUDE_RE.search(title):
+            continue
+        if not _FLASH_TG_ACTION_RE.search(title):
+            continue
+        if not _tg_budget_ok(deadline):
+            break  # 선점 없이 다음 사이클 재시도
+        label = it.get("label") or "매크로"
+        ekey = _flash_event_key(title, label)
+        age_min = max(0, int((now_ts - pub_ts) / 60))
+        when = datetime.fromtimestamp(pub_ts, ET).strftime("%H:%M ET")
+        msg = _tg_msg(
+            f"🚨 긴급 매크로 속보 · {label} · {when}",
+            [("뉴스", title),
+             ("출처", f"{it.get('source') or 'Flash Wire'} · {age_min}분 전")],
+        )
+        res = _tg_claim_send(
+            f"alert:macro-flash:{ekey}", _FLASH_TG_CLAIM_TTL, msg,
+            _LAST_MACRO_FLASH_TG, ekey, deadline=deadline,
+            allow_after_hours=True)
+        if res.get("status") in ("sent", "partial"):
+            sent.append({"label": label, "title": title,
+                         "status": res["status"]})
+        elif res.get("status") == "error":
+            # 발송 실패는 선점이 해제돼 다음 사이클 재시도 가능.
+            # 같은 사이클에서 다른 사건까지 막지는 않는다.
+            logger.warning("macro flash telegram failed: %s", label)
+    return sent
 
 
 # ─────────────────────────────────────────────────────────────
@@ -7554,8 +7674,20 @@ def check_shock(request: Request):
         logger.exception("check-shock regime failed")
         regime_tg = {"status": "error", "reason": "regime_failed"}
     if not _is_rth(now_et):
+        # 매크로 긴급 속보는 밤·주말에도 보낸다 (2026-12-31 James 승인,
+        # 마감 후 차단의 유일한 예외). 크론이 이 시간에도 돌아야 발송되며,
+        # 코드로는 크론 스케줄을 바꿀 수 없다 — cron-job.org에서 밤/주말
+        # 시간대까지 확장해야 한다 (안내 별도). Schwab 조회는 하지 않는다.
+        macro_tg = None
+        try:
+            macro_tg = _check_macro_flash_telegram(
+                deadline=time.time() + 15.0)
+        except Exception:
+            logger.exception("check-shock macro flash failed")
+            macro_tg = {"status": "error", "reason": "macro_flash_failed"}
         return {"status": "skipped", "reason": "RTH 아님/휴장일",
                 "regime": regime_tg,
+                "macro_flash": macro_tg,
                 "now_et": now_et.strftime("%m/%d %H:%M ET")}
 
     token, _ = get_schwab_token()
@@ -7695,6 +7827,16 @@ def check_shock(request: Request):
 
     # 뉴스 단계는 핵심 알람 뒤, 남은 예산 안에서만 (전체 소프트 예산
     # 30초 — 1분 크론 주기 안쪽. 예산 부족이면 선점 없이 다음 사이클).
+    # 매크로 긴급 속보를 뉴스 단계 맨 앞에 둔다 — 관세 포고·공습 검토는
+    # 대형주 뉴스보다 급하고, 뒤 단계 예산은 경과 시간 기준으로 자동 축소.
+    macro_tg = None
+    try:
+        macro_tg = _check_macro_flash_telegram(
+            deadline=time.time() + min(8.0, 30.0 - (time.time() - _cs_t0)))
+    except Exception:
+        logger.exception("check-shock macro flash failed")
+        macro_tg = {"status": "error", "reason": "macro_flash_failed"}
+
     # 가격 알람 → 뉴스 자체 감시 순서는 유지한다 (같은 헤드라인 해시
     # 공유로 중복 발송 방지).
     leader = None
@@ -7714,6 +7856,7 @@ def check_shock(request: Request):
     return {"status": "checked",
             "alert": shock_alert.get("title") if shock_alert.get("active") else None,
             "telegram": tg, "leader": leader, "news_watch": news_watch,
+            "macro_flash": macro_tg,
             "regime": regime_tg,
             "reversal": rev_tg,
             "early_warning": early_tg, "fifty": fifty_tg, "ma": ma_tg,
@@ -8505,6 +8648,12 @@ def get_market_data(request: Request, rsi_tf: str = "1H", cvd_tf: str = "10m", p
         shock_alert = {"active": False}
     if shock_alert and shock_alert.get("active"):
         _dispatch_alert(send_telegram_shock_alert, shock_alert, spx_p)
+
+    # 매크로 긴급 속보 텔레그램 (v47) — 주 경로는 check-shock 크론이고
+    # 폴링은 보조다. 크론이 밤 시간대에 안 돌아도 화면을 보는 동안은
+    # 발송되며, 중복은 사건 단위 KV 선점이 막는다. flash 수집은 위에서
+    # 이미 캐시를 채웠으므로 추가 RSS 대기는 거의 없다.
+    _dispatch_alert(_check_macro_flash_telegram)
 
     # IV Rank (6) — VIX 일별 종가를 KV에 적립해 1년 랭크 계산 (크레딧 매도 타이밍 잣대)
     iv_rank = _get_iv_rank(quotes.get("vix"), now_et)
