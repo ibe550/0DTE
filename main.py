@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v42"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v42 2026-12-31 (v42 ES 등락 기준가 수정 — 12/31 04:35 ES 7,358에 -97(-1.30%)로 기준가가 약 7,455(이틀 전 세션 수준)에 고정돼 야간 하락이 과장됨(James 지적): Yahoo chartPreviousClose는 차트 구간(range=1d) 시작 직전 종가라 야간 조회에서 그저께 정산가가 될 수 있는데 previousClose(직전 세션)보다 우선 쓰고 있었음 — 선물 경로는 previousClose만 사용, ES는 18:00 ET 세션 경계 직전 정산 구간(15:50 봉) 종가를 캔들에서 직접 구해 기준가로 우선 사용, 기준가를 못 구하면 Schwab closePrice/netChange를 남기지 않고 등락 N/A; v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v44"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v44 2026-12-31 (v44 v41~v43 교차 검증 4건 수정 — 신선한 야간 ES 호가를 낡은 10m 캔들 종가로 덮는 역전 제거(교체는 체결 시각 없음/stale일 때만, 캔들이 quote보다 최신일 때만), Flash 매크로가 general 쿼리로 들어오면 kind 불일치로 탈락하던 것 수정(매크로 수집에 general 항목 포함+쿼리 키워드 보강, default 단독 매칭에 문맥 요구, 미래 pubDate 5분 여유, 두 쿼리 병렬화), Yahoo 선물 previousClose 누락 시 차트 봉에서 직전 세션 정산 구간 종가로 기준가 폴백(정규장 ES는 캐시된 10m 캔들 peek, overnight 갭은 카드 기준가 재사용, 조기폐장일 정산 봉은 마감-10분); v43 Flash 속보 표시 복구+매크로 확장 — 백엔드가 flash_news를 보내는데 프론트에 그리는 코드가 없어 박스가 항상 숨겨져 있었고, 조회 쿼리(S&P500/Fed/유가 AND stocks/economy/rates)+when:2h라 전날 저녁 구리 관세 포고·이란 재공습 검토 같은 매크로 뉴스가 안 걸리고 아침이면 만료됨(James 지적): 강한 매크로 키워드(관세 포고·군사 공격/공습 검토·제재·셧다운·연준 긴급)는 신뢰 소스 조건+18시간 창으로 수집해 다음 날 장중까지 표시, 일반 속보는 2시간 창 유지, 발행 시각 라벨·사건 단위 중복 제거·총 4건 상한, events.js에 flash 렌더 추가; 텔레그램 발송은 하지 않음 — 가격 급변은 shock 알람이 잡고 헤드라인만으로 보내면 오탐 재발; v42 v42 ES 등락 기준가 수정 — 12/31 04:35 ES 7,358에 -97(-1.30%)로 기준가가 약 7,455(이틀 전 세션 수준)에 고정돼 야간 하락이 과장됨(James 지적): Yahoo chartPreviousClose는 차트 구간(range=1d) 시작 직전 종가라 야간 조회에서 그저께 정산가가 될 수 있는데 previousClose(직전 세션)보다 우선 쓰고 있었음 — 선물 경로는 previousClose만 사용, ES는 18:00 ET 세션 경계 직전 정산 구간(15:50 봉) 종가를 캔들에서 직접 구해 기준가로 우선 사용, 기준가를 못 구하면 Schwab closePrice/netChange를 남기지 않고 등락 N/A; v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -2262,20 +2262,88 @@ def _es_prev_settlement_ref(candles, now_et):
     if start_ts - last["t"] > 4 * 86400:
         return None
     last_day = datetime.fromtimestamp(last["t"], ET).date()
+    # 정산 구간 봉은 마감 10분 전 시작 봉 (평소 15:50, 조기폐장일 12:50).
+    # 15:50 하드코딩이면 조기폐장일에 그 봉이 없어 마지막 봉으로 떨어진다.
+    _settle_min = _market_close_min(last_day) - 10
     for c in prior:
         dt = datetime.fromtimestamp(c["t"], ET)
-        if dt.date() == last_day and dt.hour == 15 and dt.minute == 50:
+        if dt.date() == last_day and dt.hour * 60 + dt.minute == _settle_min:
             return num(c.get("c"))
     return num(last.get("c"))
 
 
+def _yahoo_settle_min(ysym):
+    """선물 정산 시각(분, ET). ES 등 주가지수 16:00, 원유(CL/BZ) 14:30."""
+    root = (ysym or "").split("=")[0].split(".")[0].upper()
+    # 월물 심볼(ESH27/CLG27/BZH27)은 뒤 3자(월코드+연도)를 뗀다
+    if len(root) > 2 and root[-3:-2].isalpha() and root[-2:].isdigit():
+        root = root[:-3]
+    return 870 if root in ("CL", "BZ") else 960
+
+
+def _yahoo_prev_from_bars(result, ysym, now_et=None):
+    """previousClose가 없을 때 차트 봉에서 직전 세션 정산 구간 종가.
+
+    Yahoo 선물 메타는 previousClose가 자주 비어 온다. chartPreviousClose는
+    이틀 전 값이 될 수 있어 못 쓰고(v42), 대신 range=5d 봉에서 현재
+    세션 시작(18:00 ET) 직전 세션의 정산 시각 직전 봉 종가를 쓴다.
+    직전 세션 봉이 없으면 None — 기준가를 지어내지 않는다."""
+    try:
+        if not result:
+            return None
+        if now_et is None:
+            now_et = datetime.now(ET)
+        start_ts = _futures_session_start(now_et)
+        if not start_ts:
+            return None
+        stamps = result.get("timestamp") or []
+        quote = ((result.get("indicators") or {}).get("quote") or [{}])[0] or {}
+        closes = quote.get("close") or []
+        prior = [(t, num(c)) for t, c in zip(stamps, closes)
+                 if num(t) and t < start_ts and num(c)]
+        if not prior:
+            return None
+        last_t, last_c = prior[-1]
+        if start_ts - last_t > 4 * 86400:
+            return None
+        last_day = datetime.fromtimestamp(last_t, ET).date()
+        settle_min = _yahoo_settle_min(ysym)
+        if settle_min == 960:  # 주가지수 조기폐장일 정산 구간 반영
+            settle_min = _market_close_min(last_day)
+        best = None
+        for t, c in prior:
+            dt = datetime.fromtimestamp(t, ET)
+            if dt.date() == last_day and dt.hour * 60 + dt.minute < settle_min:
+                best = c  # 정산 시각 직전 마지막 봉
+        return best if best is not None else last_c
+    except Exception:
+        return None
+
+
+def _yahoo_future_chart(ysym):
+    """Yahoo 선물 차트 (meta, result). previousClose 누락 폴백용으로
+    range=5d·15m 봉까지 받는다 (현재가는 메타 regularMarketPrice)."""
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}"
+           "?interval=15m&range=5d")
+    res = _http().get(url, headers=HEADERS, timeout=3.5)
+    if res.status_code != 200:
+        return None, None
+    result = ((res.json().get("chart", {}).get("result") or [{}])[0]) or {}
+    return result.get("meta") or {}, result
+
+
+def _yahoo_future_prev(meta, result, ysym):
+    prev = _yahoo_prev_close(meta)
+    if prev is None:
+        prev = _yahoo_prev_from_bars(result, ysym)
+    return prev
+
+
 def fetch_yahoo_realtime_future(ysym):
     try:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}?interval=1m&range=1d"
-        res = _http().get(url, headers=HEADERS, timeout=3.5)
-        if res.status_code == 200:
-            meta = ((res.json().get("chart", {}).get("result") or [{}])[0] or {}).get("meta") or {}
-            prev = _yahoo_prev_close(meta)
+        meta, result = _yahoo_future_chart(ysym)
+        if meta is not None:
+            prev = _yahoo_future_prev(meta, result, ysym)
             return make_quote(meta.get("regularMarketPrice"), prev, None, f"Yahoo ({ysym})")
     except Exception:
         logger.debug("suppressed exception at line 1491", exc_info=True)
@@ -2289,11 +2357,9 @@ def _yahoo_prev_ref(ysym):
 
     def load():
         try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}?interval=1m&range=1d"
-            res = _http().get(url, headers=HEADERS, timeout=3.5)
-            if res.status_code == 200:
-                meta = ((res.json().get("chart", {}).get("result") or [{}])[0] or {}).get("meta") or {}
-                return _yahoo_prev_close(meta)
+            meta, result = _yahoo_future_chart(ysym)
+            if meta is not None:
+                return _yahoo_future_prev(meta, result, ysym)
         except Exception:
             logger.debug("suppressed exception at line 1508", exc_info=True)
         return None
@@ -2307,12 +2373,10 @@ def _yahoo_contract_ref(ysym):
 
     def load():
         try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}?interval=1m&range=1d"
-            res = _http().get(url, headers=HEADERS, timeout=3.5)
-            if res.status_code == 200:
-                meta = ((res.json().get("chart", {}).get("result") or [{}])[0] or {}).get("meta") or {}
+            meta, result = _yahoo_future_chart(ysym)
+            if meta is not None:
                 price = num(meta.get("regularMarketPrice"))
-                prev = _yahoo_prev_close(meta)
+                prev = _yahoo_future_prev(meta, result, ysym)
                 if price is not None and prev is not None:
                     return (price, prev)
         except Exception:
@@ -2373,15 +2437,22 @@ def get_all_quotes(token):
             tt = (item or {}).get("trade_time")
             return bool(tt) and (_now_ts - tt) > 600
 
+        def _quote_untrusted(item):
+            # 체결 시각이 없거나 낡은 quote만 캔들 대조 대상이다.
+            # 신선한 야간 호가를 30초 캐시 캔들 종가로 덮으면 최신
+            # 체결을 옛 가격으로 되돌리는 역전이 된다 (v44 교차 검증).
+            tt = (item or {}).get("trade_time")
+            return not tt or (_now_ts - tt) > 600
+
         _es_item = result.get("es")
         _es_ref_candles = None
         _es_ref_symbol = None
         if _es_item and src_kind(_es_item.get("source") or "") == "schwab" \
-                and (_quote_stale(_es_item) or not _rth):
+                and (_quote_untrusted(_es_item) or not _rth):
             # 캔들은 stale 가격 교체뿐 아니라 등락 기준가(직전 세션
-            # 정산 구간 종가) 산출에도 쓴다. 정규장 중에는 Yahoo
-            # previousClose가 직전 정산가라 추가 조회를 하지 않는다
-            # (크론 알람 경로 지연 방지).
+            # 정산 구간 종가) 산출에도 쓴다. 정규장 중 신선한 quote면
+            # 추가 조회를 하지 않는다 (크론 알람 경로 지연 방지).
+            # 정규장 기준가는 아래에서 캐시된 캔들 peek로 보완한다.
             try:
                 _es_c0 = get_es_candles(token, "10m") or {}
                 _es_ref_candles = _es_c0.get("candles")
@@ -2389,17 +2460,24 @@ def get_all_quotes(token):
             except Exception:
                 _es_ref_candles = None
         if _es_item and src_kind(_es_item.get("source") or "") == "schwab" \
-                and (_quote_stale(_es_item) or not _rth):
-            # 정규장 외에는 매번 캔들과 대조한다 (대시보드 폴링 때만 도는
-            # 경로라 비용은 30초 캔들 캐시 수준. 크론은 정규장 시간대만 돈다).
-            # 정규장 중에는 체결 시각이 낡을 때만 대조해 평소 비용을 없앤다.
+                and _quote_untrusted(_es_item):
+            # 교체는 체결 시각이 없거나 낡았을 때만. 정규장 외라는
+            # 이유만으로 신선한 호가를 캔들 종가(30초 캐시)로 덮지
+            # 않는다. 캔들도 quote 체결보다 확실히 최신이어야 한다.
             _es_c = ({"candles": _es_ref_candles, "es_symbol": _es_ref_symbol}
                      if _es_ref_candles else None)
             _candles = _es_ref_candles or []
             if _candles:
                 _last = _candles[-1]
                 _c_close, _c_t = num(_last.get("c")), num(_last.get("t"))
+                _tt = num(_es_item.get("trade_time"))
+                # 캔들 봉 구간 [_c_t, _c_t+600)이 quote 체결 이후를
+                # 덮을 때만 최신으로 본다. 체결 시각이 없으면 현재
+                # 진행 중인 봉(시작 11분 이내)일 때만 교체한다.
+                _candle_newer = bool(_c_t) and (
+                    (_c_t + 600 > _tt) if _tt else (_now_ts - _c_t) <= 660)
                 if _c_close and _c_t and (_now_ts - _c_t) <= 1200 \
+                        and _candle_newer \
                         and abs(_c_close - _es_item["price"]) > 1.0:
                     _front = (_es_c or {}).get("es_symbol") or es_front_month_local()
                     _fixed = make_quote(
@@ -2482,8 +2560,16 @@ def get_all_quotes(token):
                     # 구간 종가를 우선한다 — Yahoo previousClose의
                     # 세션 롤링 시점이 18:00과 어긋나면 이틀 전
                     # 정산가가 남을 수 있다 (2026-12-31 James 지적).
+                    # 정규장 중 신선한 quote라 캔들을 새로 안 받았으면
+                    # 이미 캐시된 10m 캔들을 peek해 쓴다 — Yahoo
+                    # previousClose 누락 시 등락 N/A 방지 (추가 조회 없음).
+                    _ref_candles = _es_ref_candles
+                    if not _ref_candles:
+                        _peeked = _cache_peek("candles:es:10m", max_age=3600)
+                        if isinstance(_peeked, dict):
+                            _ref_candles = _peeked.get("candles")
                     _candle_ref = _es_prev_settlement_ref(
-                        _es_ref_candles, _now_et)
+                        _ref_candles, _now_et)
                     if _candle_ref:
                         best_prev = _candle_ref
                 if best_prev:
@@ -2504,54 +2590,218 @@ def get_all_quotes(token):
 # ─────────────────────────────────────────────────────────────
 # FLASH 실시간 속보 엔진
 # ─────────────────────────────────────────────────────────────
+# 의도 (2026-12-31 James 요청): 구리 관세 포고(전날 21:42 ET 발표),
+# 이란 재공습 검토 회의(전날 저녁)처럼 시장을 움직이는 매크로 뉴스가
+# 다음 날 대시보드에 떠야 한다. 기존 구조의 문제는 셋이었다.
+#  1) 프론트에 flash_news를 그리는 코드가 없어 박스가 항상 숨겨져 있었다
+#     (events.js에서 렌더 추가).
+#  2) 조회 쿼리가 (S&P500/Fed/유가) AND (stocks/economy/rates)라
+#     관세·군사 헤드라인이 애초에 안 걸렸다.
+#  3) when:2h라 전날 저녁 뉴스는 아침이면 만료됐다.
+# 그래서 강한 매크로 키워드는 18시간 창 + 신뢰 소스 조건으로 따로
+# 수집하고, 일반 시장 속보는 기존 2시간 창을 유지한다. 화면 표시
+# 전용이며 텔레그램으로는 보내지 않는다 — 가격 급변은 shock 알람이
+# 이미 잡고, 헤드라인만으로 알람을 보내면 v37에서 고친 오탐이
+# 매크로 쪽에서 재발한다 (James 선호: 확실한 한 번).
+_FLASH_MACRO_PATTERNS = [
+    # (정규식, 카테고리 라벨, tone) — 강한 키워드만. 약한 단어는
+    # 일반 속보 경로로만 들어온다.
+    (r"\btariffs?\b|\bimport dut(?:y|ies)\b|\btrade war\b", "관세", "bear"),
+    (r"\b(?:military strikes?|air ?strikes?|missile strikes?|"
+     r"strikes? on|attack(?:s|ed|ing)? (?:on )?(?:iran|israel|russia|"
+     r"ukraine|china|taiwan|north korea|venezuela|cuba)|"
+     r"(?:weighs?|considers?|considering) (?:new |fresh |restarting |resuming )?(?:strikes?|military action|attack)|"
+     r"invasion|invades?|military operations?|war (?:with|against)|"
+     r"strait of hormuz|blockade)\b", "군사·지정학", "bear"),
+    (r"\bsanctions?\b|\bexport controls?\b|\bembargo\b", "제재", "bear"),
+    # default 단독은 "by default" 같은 일상 표현까지 잡으므로
+    # 채무·국가 문맥이 붙을 때만 부도로 분류한다.
+    (r"\bgovernment shutdown\b|\bdebt ceiling\b|"
+     r"\b(?:debt|sovereign|treasury|u\.s\.|us|government|federal)\s+default(?:s|ed)?\b|"
+     r"\bdefaults? on (?:its |the |u\.s\. )?(?:debt|obligations?)\b",
+     "셧다운·부도", "bear"),
+    (r"\bemergency (?:rate )?(?:cut|hike|meeting)\b|"
+     r"\bfed (?:cuts?|hikes?|raises?) rates?\b|"
+     r"\brate (?:cut|hike) (?:announced|decision)\b", "연준 긴급", "pending"),
+    (r"\bproclamation\b.*\b(?:tariff|dut|import|copper|steel|chip)",
+     "관세", "bear"),
+]
+_FLASH_MACRO_RES = [(re_lib.compile(p, re_lib.I), label, tone)
+                    for p, label, tone in _FLASH_MACRO_PATTERNS]
+# 매크로 속보는 신뢰 소스만 — 무명 블로그의 전쟁·관세 헤드라인으로
+# 화면이 도배되는 것을 막는다. 일반 속보는 기존대로 소스 제한 없음.
+_FLASH_TRUSTED_SOURCES = (
+    "reuters", "associated press", "ap news", "bloomberg",
+    "wall street journal", "wsj", "cnbc", "axios", "cbs news",
+    "nbc news", "abc news", "cnn", "usa today", "white house",
+    "financial times", "ft.com", "barron", "marketwatch",
+    "the new york times", "washington post", "politico",
+    "al jazeera", "bbc", "guardian", "fox news", "fox business",
+    "yahoo finance", "investing.com", "seeking alpha",
+)
+_FLASH_EXCLUDE_WORDS = [
+    "shooting", "shooter", "gunman", "police", "murder", "arrested",
+    "hurricane", "tornado", "floods",
+]
+
+
+def _flash_classify(title, source):
+    """헤드라인 분류. 반환 (kind, label, tone): kind는 macro/general/None.
+
+    macro는 강한 키워드 + 신뢰 소스 둘 다일 때만. 키워드만 있고
+    소스가 약하면 버린다 (표시 전용이라도 오탐 도배 방지).
+    """
+    t = title or ""
+    t_lower = t.lower()
+    if any(w in t_lower for w in _FLASH_EXCLUDE_WORDS):
+        return None, None, None
+    src_lower = (source or "").lower()
+    for rx, label, tone in _FLASH_MACRO_RES:
+        if rx.search(t):
+            if any(s in src_lower for s in _FLASH_TRUSTED_SOURCES):
+                return "macro", label, tone
+            return None, None, None
+    bull_words = ["surge", "rally", "soar", "gain", "rate cut",
+                  "easing", "inflation cools"]
+    bear_words = ["plunge", "tumble", "slump", "rate hike", "recession"]
+    is_bull = any(w in t_lower for w in bull_words)
+    is_bear = any(w in t_lower for w in bear_words)
+    if is_bull and not is_bear:
+        return "general", "지수 호재 (Bullish)", "bull"
+    if is_bear:
+        return "general", "지수 악재 (Bearish)", "bear"
+    return "general", "실시간 속보 (Catalyst)", "pending"
+
+
+def _flash_dedup_key(title):
+    """같은 사건의 재탕 헤드라인 제거용 키: 내용 단어 상위 집합."""
+    words = re_lib.findall(r"[a-z0-9%]+", (title or "").lower())
+    stop = {"the", "a", "an", "to", "of", "on", "in", "for", "and",
+            "as", "at", "by", "with", "from", "is", "are", "will"}
+    keep = [w for w in words if w not in stop]
+    return " ".join(sorted(set(keep)))
+
+
+def _flash_time_label(pub_ts, now_ts):
+    if not pub_ts:
+        return "속보"
+    age_min = max(0, int((now_ts - pub_ts) / 60))
+    when = datetime.fromtimestamp(pub_ts, ET).strftime("%m/%d %H:%M ET")
+    if age_min < 60:
+        return f"{age_min}분 전 · {when}"
+    return f"{age_min // 60}시간 {age_min % 60}분 전 · {when}"
+
+
 def fetch_flash_market_news():
+    def _fetch_query(query):
+        url = ("https://news.google.com/rss/search?q=" + query +
+               "&hl=en-US&gl=US&ceid=US:en")
+        r = _http().get(url, headers=HEADERS, timeout=4.0)
+        if r.status_code != 200:
+            return []
+        root = ET_xml.fromstring(r.text)
+        out = []
+        for it in root.findall(".//item"):
+            raw = it.findtext("title", "") or ""
+            source = raw.rsplit(" - ", 1)[1] if " - " in raw else "Flash Wire"
+            title = raw.rsplit(" - ", 1)[0] if " - " in raw else raw
+            pub_ts = None
+            pub = it.findtext("pubDate", "")
+            if pub:
+                try:
+                    from email.utils import parsedate_to_datetime
+                    pub_ts = parsedate_to_datetime(pub).timestamp()
+                except Exception:
+                    pub_ts = None
+            out.append((title.strip(), source.strip(), pub_ts))
+        return out
+
     def _fetch():
         try:
-            url = "https://news.google.com/rss/search?q=(S%26P500+OR+Stock+market+OR+Federal+Reserve+OR+Crude+Oil)+AND+(stocks+OR+economy+OR+rates)+when:2h&hl=en-US&gl=US&ceid=US:en"
-            r = _http().get(url, headers=HEADERS, timeout=4.0)
-            if r.status_code != 200:
-                return []
-            root = ET_xml.fromstring(r.text)
+            now_ts = time.time()
+            # 매크로: 전날 저녁 발표가 다음 날 장중까지 남도록 18시간 창.
+            # 일반: 기존 2시간 창 유지 (잡뉴스 만료).
+            # macro_q 키워드는 _FLASH_MACRO_PATTERNS와 맞춘다 — 패턴에만
+            # 있고 쿼리에 없으면 그 사건은 수집 자체가 안 된다.
+            macro_q = ("(tariff+OR+%22trade+war%22+OR+sanctions+OR+"
+                       "%22military+strikes%22+OR+%22air+strikes%22+OR+invasion+OR+"
+                       "%22strait+of+hormuz%22+OR+%22government+shutdown%22+OR+"
+                       "%22debt+ceiling%22+OR+proclamation+OR+%22export+controls%22+OR+"
+                       "%22emergency+rate+cut%22+OR+%22emergency+rate+hike%22)+when:18h")
+            general_q = ("(S%26P500+OR+Stock+market+OR+Federal+Reserve+OR+"
+                         "Crude+Oil)+AND+(stocks+OR+economy+OR+rates)+when:2h")
+            # 두 쿼리 병렬 실행 — 직렬이면 Google News가 느릴 때
+            # 4+4=8초로 요청 예산(8.5초)을 거의 다 먹는다.
+            _qfuts = [_ext_submit(_fetch_query, q)
+                      for q in (macro_q, general_q)]
+            macro_items, general_items = [], []
+            for _f, _q, bucket in zip(_qfuts, (macro_q, general_q),
+                                      (macro_items, general_items)):
+                try:
+                    if _f is not None:
+                        bucket.extend(_f.result(timeout=4.5) or [])
+                    else:
+                        # 풀 포화로 제출 실패 시 동기 조회로 폴백
+                        bucket.extend(_fetch_query(_q))
+                except Exception:
+                    logger.exception("flash news query failed")
+
+            picked, seen = [], set()  # seen: 채택된 헤드라인 단어 집합
+
+            def _take(items, want_kind, max_age_h, limit):
+                for title, source, pub_ts in items:
+                    if len([p for p in picked if p[0] == want_kind]) >= limit:
+                        break
+                    if not title:
+                        continue
+                    # 발행 시각을 모르면 신선도를 확인할 수 없어 제외.
+                    # 단 일반 속보는 기존 동작(표시) 유지를 위해 허용하되
+                    # 매크로는 18시간 창 검증이 필수라 시각 없으면 제외.
+                    if pub_ts is None:
+                        if want_kind == "macro":
+                            continue
+                    # 언론사 pubDate가 서버 시계보다 몇 초 앞서는
+                    # 경우가 있어 미래 방향 5분 여유를 둔다 — 여유가
+                    # 없으면 가장 최신 속보가 탈락한다.
+                    elif not (-300 <= now_ts - pub_ts <= max_age_h * 3600):
+                        continue
+                    kind, label, tone = _flash_classify(title, source)
+                    if kind != want_kind:
+                        continue
+                    key = _flash_dedup_key(title)
+                    words = set(key.split())
+                    if any(len(words & prev) >= 3
+                           and len(words & prev) / max(1, len(words | prev)) >= 0.25
+                           for prev in seen):
+                        continue
+                    seen.add(frozenset(words))
+                    picked.append((kind, title, source, label, tone, pub_ts))
+
+            # 매크로는 general 쿼리로 들어온 것도 함께 본다 — 연준
+            # 긴급처럼 general 쿼리가 먼저 잡는 매크로가 kind 불일치로
+            # 탈락하던 문제. 중복은 seen 집합이 제거한다.
+            _take(macro_items + general_items, "macro", 18, 3)
+            _take(general_items, "general", 3, 2)
+            # 매크로 먼저, 그 안에서 최신순. 총 4건 상한.
+            picked.sort(key=lambda p: (0 if p[0] == "macro" else 1,
+                                       -(p[5] or 0)))
             news_items = []
-
-            EXCLUDE_WORDS = [
-                "shooting", "shooter", "gun", "police", "killed", "dead", "murder",
-                "hurricane", "tornado", "floods", "storm", "crash", "arrested"
-            ]
-
-            for it in root.findall(".//item"):
-                if len(news_items) >= 4:
-                    break
-                title = it.findtext("title", "")
-                source = title.rsplit(" - ", 1)[1] if " - " in title else "Flash Wire"
-                title = title.rsplit(" - ", 1)[0] if " - " in title else title
-                t_lower = title.lower()
-
-                if any(w in t_lower for w in EXCLUDE_WORDS):
-                    continue
-
-                bull_words = ["surge", "rally", "soar", "gain", "rate cut", "easing", "inflation cools"]
-                bear_words = ["plunge", "tumble", "slump", "tariff", "rate hike", "recession", "sanction"]
-
-                is_bull = any(w in t_lower for w in bull_words)
-                is_bear = any(w in t_lower for w in bear_words)
-
-                if is_bull and not is_bear:
+            for kind, title, source, label, tone, pub_ts in picked[:4]:
+                if kind == "macro":
+                    tag = f"🚨 매크로 속보 · {label}"
+                elif tone == "bull":
                     tag = "🟢 지수 호재 (Bullish)"
-                    tone = "bull"
-                elif is_bear:
+                elif tone == "bear":
                     tag = "🔴 지수 악재 (Bearish)"
-                    tone = "bear"
                 else:
                     tag = "⚡ 실시간 속보 (Catalyst)"
-                    tone = "pending"
-
                 news_items.append({
-                    "title": title.strip(),
-                    "source": source.strip(),
+                    "title": title,
+                    "source": source,
                     "tag": tag,
                     "tone": tone,
-                    "time": "속보",
+                    "kind": kind,
+                    "time": _flash_time_label(pub_ts, now_ts),
                 })
             return news_items
         except Exception:
@@ -2944,7 +3194,7 @@ def _overnight_cause(all_leaders, gap, idx):
     return None
 
 
-def _build_overnight(now_et, es_price, deadline=None):
+def _build_overnight(now_et, es_price, deadline=None, es_prev=None):
     """장전 스트립용 밤사이 요약. 평일 00:00~11:30 ET에만 반환 (이후 None → 프론트 숨김).
     지수는 120초 캐시 + 병렬 조회로 폴링 비용을 묶는다."""
     if now_et.weekday() >= 5 or _is_market_holiday(now_et) \
@@ -3005,6 +3255,10 @@ def _build_overnight(now_et, es_price, deadline=None):
         # es_price가 없으면 갭을 계산할 수 없어 기준가 조회 자체가 낭비다
         if not es_price:
             f_prev = ("val", None)
+        elif es_prev:
+            # ES 카드 기준가(캔들 정산 구간 우선)를 그대로 쓴다 —
+            # Yahoo previousClose 누락 시 갭이 None으로 빠지는 것 방지.
+            f_prev = ("val", es_prev)
         else:
             _prev_hit = _cache_peek("yahoo-prev:ES=F", max_age=300)
             f_prev = ("val", _prev_hit) if _prev_hit is not None else (
@@ -8221,7 +8475,8 @@ def get_market_data(request: Request, rsi_tf: str = "1H", cvd_tf: str = "10m", p
         "levels": levels,
         "econ_events": econ_events,
         "overnight": _build_overnight(now_et, (quotes.get("es") or {}).get("price"),
-                                      deadline=t0 + RESP_BUDGET - 0.3),
+                                      deadline=t0 + RESP_BUDGET - 0.3,
+                                      es_prev=(quotes.get("es") or {}).get("prev_close")),
         "wti": quotes.get("wti"),
         "brent": quotes.get("brent"),
         "volume_profile": vp,
