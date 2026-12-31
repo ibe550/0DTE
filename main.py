@@ -11,8 +11,8 @@ import secrets as secrets_lib
 import time
 import threading
 
-DASHBOARD_VERSION = "dashboard-v41"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
-# DEPLOY_MARKER: dashboard-v41 2026-12-30 (v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
+DASHBOARD_VERSION = "dashboard-v42"  # 헤더 배지 표시용, DEPLOY_MARKER와 같이 올릴 것
+# DEPLOY_MARKER: dashboard-v42 2026-12-31 (v42 ES 등락 기준가 수정 — 12/31 04:35 ES 7,358에 -97(-1.30%)로 기준가가 약 7,455(이틀 전 세션 수준)에 고정돼 야간 하락이 과장됨(James 지적): Yahoo chartPreviousClose는 차트 구간(range=1d) 시작 직전 종가라 야간 조회에서 그저께 정산가가 될 수 있는데 previousClose(직전 세션)보다 우선 쓰고 있었음 — 선물 경로는 previousClose만 사용, ES는 18:00 ET 세션 경계 직전 정산 구간(15:50 봉) 종가를 캔들에서 직접 구해 기준가로 우선 사용, 기준가를 못 구하면 Schwab closePrice/netChange를 남기지 않고 등락 N/A; v41 ES 카드 야간 미갱신 수정 — Schwab 루트(/ES) quote lastPrice가 정규장 마감 체결에 고정돼 카드만 멈추고 명시 월물 캔들은 실시간이던 문제(James 22:40 지적): ES quote를 근월물 명시 심볼로 조회하고, 체결 시각(tradeTime) stale 판정 후 ES는 실시간 10m 캔들 종가로·WTI/BRENT는 Yahoo 실시간값으로 교체(출처 라벨 명시, 캔들도 낡은 주말·휴장은 무교체); v40 ES 카드 소스 라벨에 실제 월물 심볼 표시 — /ES 루트 표기라 3월물 캐리 베이시스(약 53pt, 연환산 약 3.4%)가 시세 멈춤으로 오해됨, 가격·계산 무변경; v39 v38 경계 조건 수정 — 가격 반응 판정에서 조회 실패·데이터 부족(False, 재시도)과 실제 기준 미달(None, 확정)을 구분해, 발행 23분 후 일시적 Yahoo 지연으로 확인 못 한 후보가 _NEWS_WATCH_REACT_DONE에 영구 기록돼 묻히는 문제 제거; 창 종료 후에도 종료 봉이 창 끝을 못 덮으면 데이터 부족으로 재시도, 30분 창 만료로 자연 종료; v38 v37 교차 검증 판정·수정 — 변동성 계산식 -100 오타 지적은 오판(실제 코드 * 100.0 확인, 회귀 테스트로 고정), RSS 대기에 반응+발송 예산 예약분 캡, 등락률 보충 대기를 발송 예약분 안으로 캡, 호재/악재 분류에 목표주가 상향·하향/earnings miss/명사형 가이던스·배당/subpoena 추가, 장전 발행 뉴스는 전일 종가 갭 제외하고 개장 첫 봉부터 측정, 반응 창 종료+유예 후 미확인 후보 재조회 중단+1분봉 45초 캐시; v37 대형주 뉴스 알람 가격 확인 방식 — 헤드라인만으로는 발송 금지, 발행 후 20분 창에서 시장(SPY) 대비 움직임이 종목 평소 변동(발행 전 1분봉 실현변동성×√창, 하한 0.35%p·상한 0.9%p, 실적·가이던스는 k1.8·하한 0.25) 초과 + 헤드라인 성격 방향 일치 시에만 발송, 미확인 후보는 해시·쿨다운 미선점으로 재평가, 거래정지·파산만 가격 확인 생략, 알람 문구에 반응 수치 행 추가; v36 이벤트 카드 발언자 문구 분기 — 연준으로 확인된 발언만 연준 문구, 대통령/트럼프 발언은 "대통령 발언 직후", 그 외 발언자는 중립 "발언 직후", 패널 제목 "중요 발표 & 주요 발언"으로 정정, 지표 발표 문구 무변경; v35 방향 카드 표시 정정 — 요약 문구가 CVD 톤과 반대일 때 모멘텀/체결 압력 분리 표시, 프리장·개장 초반·장외 기준 라벨(전일 배경 포함·프리장 갭 미반영·RSI 전일 종가 기준) 추가, 점수 계산 무변경; v34 사소한 정리 2건 — check_shock spy_1m 동기 재시도 조건을 다른 조회와 통일(제출 실패 시에만 폴백), get_gex 미사용 ratio 파라미터 제거해 GEX를 처음부터 병렬 제출, _dispatch_alert 진입 검사를 수신 측 _tg_budget_ok와 동일 기준으로 일치; v33 다른 AI 비판 3차 3건 판정·수정 — deadline 경계 구간 선점 후 발송 미시도 방지(선점 타임아웃에 발송 창+해제 예약분 확보, shock kv_exists 타임아웃 축소+선점 전 예산 재확인, MA/대형주/속보 루프 이벤트별 재확인), 인증 MGET 주석 정정(클러스터 CROSSSLOT은 MGET도 동일, Upstash REST라 무해), shock 메모리 가드 락 안 읽기·check_shock 조회 병렬화; v32 다른 AI 비판 2차 5건 판정·수정 — _tg_claim_send 메모리 가드 TTL 적용(30분 쿨다운 종일 차단 해소), market-data 동기 발송 남은 예산 deadline 전달(선점만 남는 종료 방지), 장세 5일 재료 $SPX 일봉 직접 조회+일봉 날짜 해석 방어, check_shock 핵심 알람 먼저·뉴스 예산 배분, 인증 Lua 동적 키 제거(GET+MGET)·장세 상태 락; v31 다른 AI 비판 11건 판정·수정 — 데드코드 optimizer/opt_width 제거, 5일 상승폭 일봉 기준 정정, elapsed_text 제거, _tg_send timeout 존중, market-data 알람 동기 발송(서버리스 동결 시 선점만 걸린 채 누락 방지), 스레드 로컬 HTTP 세션 풀링, 인증 Lua 1회 왕복, 토큰 락 안 KV MGET, 전역 가드 락+상한 정리, presence 해시 전환; v30 장세 흐름 알람 제목에 "(최근 5일 기준)" 표기 추가 — James 요청; v29 장세 흐름 알람 문구 간소화 — "판정" 단어 제거·점수 % 표시·5일 평균/5일 상승폭/VIX1D만, 실제 적중률 KV 기록·다음 거래일 대조 누적 추가, 점수 계산 무변경; v28 VIX 기간구조 역전 참고 행, v27 오늘 장세 알람 추가 — 09:25 ET 하루 1회, v26 대형주 속보 오탐 수정, v25 ABS PIN 자석 강도 라벨, v24 속보 쿨다운 KV 정렬, v23 속보 키워드 동사형 포함)
 # AUTH_DISABLED: True면 비밀번호/토큰 검사 없이 모두 통과 (임시 테스트용)
 # 진단 모드: False로 두면 아래 _dashboard_users()가 상세 진단 정보를 반환
 AUTH_DISABLED = False
@@ -2214,13 +2214,68 @@ def fetch_schwab_quotes(token, symbols):
     return out
 
 
+def _yahoo_prev_close(meta):
+    """Yahoo 메타의 직전 세션 종가/정산가.
+
+    chartPreviousClose는 쓰지 않는다 — 차트 구간(range=1d) 시작 직전
+    종가라 야간·새벽 조회에서는 그저께 세션 정산가가 돼 등락이
+    이틀치로 부풀려진다 (2026-12-31 04:35 ET ES 7,358에 -97 표시,
+    기준가 약 7,455 — James 지적. _yahoo_leader 주석의 같은 함정).
+    previousClose만 직전 세션 기준가다. 없으면 None(등락 N/A)."""
+    return num((meta or {}).get("previousClose"))
+
+
+def _futures_session_start(now_et):
+    """현재 CME 선물 세션 시작 epoch (18:00 ET, 일~목 저녁 개장).
+
+    금·토 18:00에는 새 세션이 열리지 않으므로 그 구간에서는 직전
+    금요일 세션(목요일 18:00 시작)이 현재 세션이다."""
+    for back in range(0, 5):
+        d = now_et.date() - timedelta(days=back)
+        if d.weekday() in (4, 5):  # 금·토 저녁은 개장 없음
+            continue
+        start = ET.localize(datetime(d.year, d.month, d.day, 18, 0, 0))
+        if start <= now_et:
+            return int(start.timestamp())
+    return None
+
+
+def _es_prev_settlement_ref(candles, now_et):
+    """ES 등락 기준가: 현재 세션 시작(18:00 ET) 직전 세션의 정산 구간 종가.
+
+    CME 정산은 16:00 ET(15:00 CT) 기준이라 직전 거래일 15:50 시작
+    10m 봉 종가가 정산가에 가장 가깝다. 그 봉이 없으면 세션 시작
+    직전 마지막 봉 종가로 폴백한다. 직전 세션 봉이 아예 없으면
+    None — 기준가를 지어내지 않는다 (등락 N/A)."""
+    if not candles:
+        return None
+    start_ts = _futures_session_start(now_et)
+    if not start_ts:
+        return None
+    prior = [c for c in candles
+             if num(c.get("t")) and c["t"] < start_ts and num(c.get("c"))]
+    if not prior:
+        return None
+    last = prior[-1]
+    # 직전 세션 봉인지 확인: 세션 시작보다 너무 오래된 봉(연휴 이상
+    # 공백이 아닌데 4일 초과)은 직전 세션으로 볼 수 없다.
+    if start_ts - last["t"] > 4 * 86400:
+        return None
+    last_day = datetime.fromtimestamp(last["t"], ET).date()
+    for c in prior:
+        dt = datetime.fromtimestamp(c["t"], ET)
+        if dt.date() == last_day and dt.hour == 15 and dt.minute == 50:
+            return num(c.get("c"))
+    return num(last.get("c"))
+
+
 def fetch_yahoo_realtime_future(ysym):
     try:
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}?interval=1m&range=1d"
         res = _http().get(url, headers=HEADERS, timeout=3.5)
         if res.status_code == 200:
             meta = ((res.json().get("chart", {}).get("result") or [{}])[0] or {}).get("meta") or {}
-            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+            prev = _yahoo_prev_close(meta)
             return make_quote(meta.get("regularMarketPrice"), prev, None, f"Yahoo ({ysym})")
     except Exception:
         logger.debug("suppressed exception at line 1491", exc_info=True)
@@ -2238,7 +2293,7 @@ def _yahoo_prev_ref(ysym):
             res = _http().get(url, headers=HEADERS, timeout=3.5)
             if res.status_code == 200:
                 meta = ((res.json().get("chart", {}).get("result") or [{}])[0] or {}).get("meta") or {}
-                return num(meta.get("chartPreviousClose") or meta.get("previousClose"))
+                return _yahoo_prev_close(meta)
         except Exception:
             logger.debug("suppressed exception at line 1508", exc_info=True)
         return None
@@ -2257,7 +2312,7 @@ def _yahoo_contract_ref(ysym):
             if res.status_code == 200:
                 meta = ((res.json().get("chart", {}).get("result") or [{}])[0] or {}).get("meta") or {}
                 price = num(meta.get("regularMarketPrice"))
-                prev = num(meta.get("chartPreviousClose") or meta.get("previousClose"))
+                prev = _yahoo_prev_close(meta)
                 if price is not None and prev is not None:
                     return (price, prev)
         except Exception:
@@ -2319,16 +2374,28 @@ def get_all_quotes(token):
             return bool(tt) and (_now_ts - tt) > 600
 
         _es_item = result.get("es")
+        _es_ref_candles = None
+        _es_ref_symbol = None
+        if _es_item and src_kind(_es_item.get("source") or "") == "schwab" \
+                and (_quote_stale(_es_item) or not _rth):
+            # 캔들은 stale 가격 교체뿐 아니라 등락 기준가(직전 세션
+            # 정산 구간 종가) 산출에도 쓴다. 정규장 중에는 Yahoo
+            # previousClose가 직전 정산가라 추가 조회를 하지 않는다
+            # (크론 알람 경로 지연 방지).
+            try:
+                _es_c0 = get_es_candles(token, "10m") or {}
+                _es_ref_candles = _es_c0.get("candles")
+                _es_ref_symbol = _es_c0.get("es_symbol")
+            except Exception:
+                _es_ref_candles = None
         if _es_item and src_kind(_es_item.get("source") or "") == "schwab" \
                 and (_quote_stale(_es_item) or not _rth):
             # 정규장 외에는 매번 캔들과 대조한다 (대시보드 폴링 때만 도는
             # 경로라 비용은 30초 캔들 캐시 수준. 크론은 정규장 시간대만 돈다).
             # 정규장 중에는 체결 시각이 낡을 때만 대조해 평소 비용을 없앤다.
-            try:
-                _es_c = get_es_candles(token, "10m")
-            except Exception:
-                _es_c = None
-            _candles = (_es_c or {}).get("candles") or []
+            _es_c = ({"candles": _es_ref_candles, "es_symbol": _es_ref_symbol}
+                     if _es_ref_candles else None)
+            _candles = _es_ref_candles or []
             if _candles:
                 _last = _candles[-1]
                 _c_close, _c_t = num(_last.get("c")), num(_last.get("t"))
@@ -2394,6 +2461,10 @@ def get_all_quotes(token):
                         continue
                     y_price, y_prev = ref
                     dist = abs(y_price - price)
+                    # 만기 지난 월물 등 다른 계약의 정산가를 기준가로
+                    # 쓰지 않는다 — 같은 계약이면 가격이 1% 안에 있어야 한다.
+                    if price and dist / price > 0.01:
+                        continue
                     if best_dist is None or dist < best_dist:
                         best_dist, best_prev = dist, y_prev
                 if best_prev is None:
@@ -2406,8 +2477,23 @@ def get_all_quotes(token):
                         best_prev = _y_wait(_pf)
                     if best_prev is None:
                         best_prev = _cache_peek(f"yahoo-prev:{YAHOO_FUTURES[k]}", max_age=3000)
+                if k == "es":
+                    # ES 기준가는 세션 경계(18:00 ET) 기준 캔들 정산
+                    # 구간 종가를 우선한다 — Yahoo previousClose의
+                    # 세션 롤링 시점이 18:00과 어긋나면 이틀 전
+                    # 정산가가 남을 수 있다 (2026-12-31 James 지적).
+                    _candle_ref = _es_prev_settlement_ref(
+                        _es_ref_candles, _now_et)
+                    if _candle_ref:
+                        best_prev = _candle_ref
                 if best_prev:
                     result[k] = make_quote(price, best_prev, None, result[k]["source"],
+                                           trade_time=result[k].get("trade_time")) or result[k]
+                else:
+                    # 기준가를 못 구하면 Schwab closePrice/netChange를
+                    # 남기지 않는다 — 세션 롤링이 안 된 이틀 전 기준
+                    # 등락이 표시되는 것보다 N/A가 낫다.
+                    result[k] = make_quote(price, None, None, result[k]["source"],
                                            trade_time=result[k].get("trade_time")) or result[k]
 
         return result if any(result.values()) else None
